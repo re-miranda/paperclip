@@ -14,11 +14,11 @@ export interface CommentReader {
 
 type VisibilityDb = Pick<Db, "select">;
 
-async function parkedCommentIds(db: VisibilityDb, companyId: string, issueId: string, agentId: string): Promise<string[]> {
+async function parkedCommentIds(db: VisibilityDb, companyId: string, issueId: string | undefined, agentId: string): Promise<string[]> {
   const wakes = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
     eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
-    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+    issueId ? sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}` : undefined,
   ));
   // A malformed id can never match a comment row, and Postgres would reject the whole uuid query.
   return [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
@@ -48,12 +48,14 @@ async function readerRunFacts(db: VisibilityDb, companyId: string, runId: string
  * Never hides from board users, other agents, native Runner runs, a run whose
  * own starting wake carried the comment, or the agent's own comments.
  *
+ * Leave `issueId` out to cover every task of the company (company-wide reads).
+ *
  * Example: `await commentIdsHiddenFromAgentReader(db, { companyId, issueId,
  * reader: req.actor })` returns `["<queued comment id>"]` for the busy agent
  * and `[]` for everyone else.
  */
 export async function commentIdsHiddenFromAgentReader(db: VisibilityDb, input: {
-  companyId: string; issueId: string; reader: CommentReader;
+  companyId: string; issueId?: string; reader: CommentReader;
 }): Promise<string[]> {
   const { companyId, issueId, reader } = input;
   if (reader.type !== "agent" || !reader.agentId) return [];
@@ -63,7 +65,7 @@ export async function commentIdsHiddenFromAgentReader(db: VisibilityDb, input: {
   const candidates = run.native ? [] : parked.filter(id => !run.received.includes(id));
   if (candidates.length === 0) return [];
   const rows = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    eq(issueComments.companyId, companyId), issueId ? eq(issueComments.issueId, issueId) : undefined,
     inArray(issueComments.id, candidates),
     or(isNull(issueComments.authorAgentId), ne(issueComments.authorAgentId, reader.agentId)),
   ));

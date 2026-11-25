@@ -164,7 +164,7 @@ describe("activity routes", () => {
     const commentId = "11111111-1111-4111-8111-111111111111";
     mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-1", companyId: "company-1" });
     mockActivityService.inputFactsForIssue.mockResolvedValue([{ action: "issue.queued_comment_steered" }]);
-    const app = await createApp({ type: "agent", companyId: "company-1", agentId: "agent-1" });
+    const app = await createApp({ type: "agent", companyId: "company-1", agentId: "agent-1" }, new NoParkedWakesDb());
     const res = await requestApp(app, baseUrl => request(baseUrl).get(`/api/issues/TEST-1/activity?view=comment-inputs&commentIds=${commentId}`));
     expect(res.status).toBe(200);
     expect(mockActivityService.inputFactsForIssue).toHaveBeenCalledWith("company-1", "issue-1", [commentId]);

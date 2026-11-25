@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
@@ -229,6 +229,18 @@ export function activityRoutes(db: Db) {
     return issueSvc.getById(rawId);
   }
 
+  /**
+   * MIR-1976: a comment event carries the comment id and a body snippet. Drop
+   * the events of comments still parked for the reading agent's next run.
+   */
+  async function withoutQueuedCommentEvents<T extends { details?: unknown }>(
+    req: Request, scope: { companyId: string; issueId?: string }, events: T[],
+  ): Promise<T[]> {
+    const hidden = await commentIdsHiddenFromAgentReader(db, { ...scope, reader: req.actor });
+    if (hidden.length === 0) return events;
+    return events.filter((event) => !hidden.includes(String((event.details as { commentId?: unknown } | null)?.commentId ?? "")));
+  }
+
   router.get("/companies/:companyId/activity", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -244,7 +256,7 @@ export function activityRoutes(db: Db) {
       caseReadCondition: await caseActivityReadSqlCondition(db, req.actor),
     };
     const result = await svc.list(filters);
-    res.json(result);
+    res.json(await withoutQueuedCommentEvents(req, { companyId }, result));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
@@ -363,13 +375,12 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      res.json(await withoutQueuedCommentEvents(req, { companyId: issue.companyId, issueId: issue.id },
+        await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data)));
       return;
     }
     const result = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50) : svc.forIssue(issue.id));
-    // MIR-1976: a comment event carries a body snippet; keep it from the agent the comment is queued for.
-    const hiddenCommentIds = await commentIdsHiddenFromAgentReader(db, { companyId: issue.companyId, issueId: issue.id, reader: req.actor });
-    res.json(result.filter((event) => !hiddenCommentIds.includes(String(event.details?.commentId ?? ""))));
+    res.json(await withoutQueuedCommentEvents(req, { companyId: issue.companyId, issueId: issue.id }, result));
   });
 
   router.get("/issues/:id/runs", async (req, res) => {

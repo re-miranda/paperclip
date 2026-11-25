@@ -204,6 +204,8 @@ export async function buildExecutionContinuation(input: {
   summary: string | null;
   exposeLowTrustRaw: boolean;
   prospectiveTaskStatus?: "todo";
+  /** MIR-1976: comments still parked for this agent's next run; left out of the history unless this wake carries them. */
+  hiddenCommentIds?: string[];
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -317,7 +319,10 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  // MIR-1976: a comment parked while this run was being prepared belongs to
+  // the next run. Showing it here too would deliver it twice.
+  const parkedForNextRun = new Set((input.hiddenCommentIds ?? []).filter((id) => !originCommentIds.includes(id)));
+  const messages = rows.filter((row) => !parkedForNextRun.has(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);

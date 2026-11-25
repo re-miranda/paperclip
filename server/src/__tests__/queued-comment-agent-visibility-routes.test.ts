@@ -17,6 +17,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { activityRoutes } from "../routes/activity.js";
 import { issueRoutes } from "../routes/issues.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { commentIdsHiddenFromAgentReader } from "../services/queued-comment-agent-visibility.js";
@@ -185,6 +186,32 @@ describePostgres("queued comments are hidden from the agent they are queued for"
     // Delivered: the follow-up run, and the earlier run too, can now read them.
     expectVisible(await readableCommentIds(f, { agentId: f.agentId, runId: followUps[0]!.id }), f);
     expectVisible(await readableCommentIds(f, busy), f);
+  });
+
+  // Review MIR-1994, finding 1: the company feed and the comment-inputs view carry the same snippet.
+  it("keeps a parked comment out of every activity view", async () => {
+    const f = await seed({ adapterType: "claude_local", queued: 1 });
+    const views = [`/api/companies/${f.companyId}/activity?entityType=issue&entityId=${f.issueId}`,
+      `/api/issues/${f.issueId}/activity?view=comment-inputs&commentIds=${f.queuedIds[0]}`];
+    for (const view of views) {
+      const busy = await request(app(f.companyId, { agentId: f.agentId, runId: f.runId })).get(view).expect(200);
+      expect(JSON.stringify(busy.body), view).not.toContain(f.queuedIds[0]);
+      const board = await request(app(f.companyId, "board")).get(view).expect(200);
+      expect(JSON.stringify(board.body), view).toContain(f.queuedIds[0]);
+    }
+  });
+
+  // Review MIR-1994, finding 2: a comment parked while a legacy run is being prepared.
+  it("keeps a parked comment out of the starting history of a legacy run, not of a native one", async () => {
+    const f = await seed({ adapterType: "claude_local", queued: 1 });
+    const history = async (hiddenCommentIds: string[]) => (await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: f.runId, context: { issueId: f.issueId, wakeCommentIds: [f.deliveredId] }, summary: null,
+      exposeLowTrustRaw: false, hiddenCommentIds })).messages.map(message => message.id);
+    const hidden = await commentIdsHiddenFromAgentReader(db, { companyId: f.companyId, issueId: f.issueId, reader: { type: "agent", agentId: f.agentId, runId: f.runId } });
+    expect(await history(hidden)).toEqual([f.deliveredId]);
+    expect(await history([])).toEqual([f.deliveredId, ...f.queuedIds]);
+    // A comment this wake itself carries is never dropped, even if still listed as parked.
+    expect(await history([f.deliveredId, ...f.queuedIds])).toEqual([f.deliveredId]);
   });
 
   it("leaves the native Runner path alone", async () => {

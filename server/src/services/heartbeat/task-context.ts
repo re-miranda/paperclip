@@ -7,6 +7,7 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { commentIdsHiddenFromAgentReader } from "../queued-comment-agent-visibility.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -144,6 +145,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           previousContextRunId: taskSession?.lastRunId,
           summary: safeContinuationSummary?.body ?? null,
           exposeLowTrustRaw,
+          // MIR-1976: legacy adapters only; the native Runner keeps its own steer and first-turn delivery.
+          hiddenCommentIds: agent.adapterType === "paperclip_runner" ? [] : await commentIdsHiddenFromAgentReader(db, {
+            companyId: agent.companyId, issueId: issueRef.id, reader: { type: "agent", agentId: agent.id, runId: run.id },
+          }),
         })
       : null;
   context.executionContinuation = executionContinuation;
