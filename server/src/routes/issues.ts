@@ -416,6 +416,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../services/issue-queued-comment-queue.js";
+import { commentIdsHiddenFromAgentReader } from "../services/queued-comment-agent-visibility.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
 const updateIssueRouteSchema = updateIssueSchema.extend({
@@ -9433,6 +9434,17 @@ export function issueRoutes(
     }
   });
 
+  /** MIR-1976: comments parked for the reading agent's next run on this task; empty for board users and other agents. */
+  function hiddenQueuedCommentIds(req: Request, issue: { id: string; companyId: string }): Promise<string[]> {
+    return commentIdsHiddenFromAgentReader(db, { companyId: issue.companyId, issueId: issue.id, reader: req.actor });
+  }
+
+  /** The `listComments` option for those ids; nothing at all when there is nothing to hide, so ordinary reads are unchanged. */
+  async function queuedCommentExclusion(req: Request, issue: { id: string; companyId: string }): Promise<{ excludeCommentIds?: string[] }> {
+    const hidden = await hiddenQueuedCommentIds(req, issue);
+    return hidden.length ? { excludeCommentIds: hidden } : {};
+  }
+
   router.get("/issues/:id/heartbeat-context", async (req, res) => {
     const id = req.params.id as string;
     const issue = await getAccessibleResource(
@@ -9443,6 +9455,7 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const hiddenCommentIds = await hiddenQueuedCommentIds(req, issue);
 
     const wakeCommentId =
       typeof req.query.wakeCommentId === "string" &&
@@ -9469,8 +9482,8 @@ export function issueRoutes(
     ] = await Promise.all([
       resolveIssueProjectAndGoal(issue),
       svc.getAncestors(issue.id),
-      svc.getCommentCursor(issue.id),
-      wakeCommentId ? svc.getComment(wakeCommentId) : null,
+      hiddenCommentIds.length ? svc.getCommentCursor(issue.id, hiddenCommentIds) : svc.getCommentCursor(issue.id),
+      wakeCommentId && !hiddenCommentIds.includes(wakeCommentId) ? svc.getComment(wakeCommentId) : null,
       svc.getRelationSummaries(issue.id),
       svc
         .listBlockerAttention(issue.companyId, [issue])
@@ -17067,8 +17080,9 @@ export function issueRoutes(
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const exclusion = await queuedCommentExclusion(req, issue);
     if (issue.conversationAgentId) {
-      const recent = await svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 21 });
+      const recent = await svc.listComments(issue.id, { companyId: issue.companyId, ...exclusion, order: "desc", limit: 21 });
       const comments = recent.slice(0, 20);
       res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, {
         comments,
@@ -17079,11 +17093,11 @@ export function issueRoutes(
       return;
     }
     const [recent, human, firstInstruction] = await Promise.all([
-      svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 5 }),
-      svc.listComments(issue.id, { companyId: issue.companyId, order: "desc", limit: 1, humanOnly: true }),
+      svc.listComments(issue.id, { companyId: issue.companyId, ...exclusion, order: "desc", limit: 5 }),
+      svc.listComments(issue.id, { companyId: issue.companyId, ...exclusion, order: "desc", limit: 1, humanOnly: true }),
       issue.description?.trim()
         ? Promise.resolve([])
-        : svc.listComments(issue.id, { companyId: issue.companyId, order: "asc", limit: 1, humanOnly: true }),
+        : svc.listComments(issue.id, { companyId: issue.companyId, ...exclusion, order: "asc", limit: 1, humanOnly: true }),
     ]);
     const comments = [...new Map([...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment])).values()];
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, {
@@ -17128,6 +17142,7 @@ export function issueRoutes(
       afterCommentId,
       order,
       limit,
+      ...(await queuedCommentExclusion(req, issue)),
     });
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id, comments),
@@ -17185,6 +17200,8 @@ export function issueRoutes(
       activeRun: await resolveActiveIssueRun(issue, { queueStateOnly: true }),
       actor: getActorInfo(req),
     });
+    const hiddenCommentIds = await hiddenQueuedCommentIds(req, issue);
+    queue.entries = queue.entries.filter((entry) => !hiddenCommentIds.includes(entry.comment.id));
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id, queue),
     );
@@ -18857,7 +18874,8 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const comment = await svc.getComment(commentId);
-    if (!comment || comment.issueId !== id) {
+    const hiddenCommentIds = comment ? await hiddenQueuedCommentIds(req, issue) : [];
+    if (!comment || comment.issueId !== id || hiddenCommentIds.includes(comment.id)) {
       res.status(404).json({ error: "Comment not found" });
       return;
     }

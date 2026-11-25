@@ -588,10 +588,9 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       { agentId: fixture.agentId, runId: fixture.runId },
     )).rejects.toMatchObject({
       status: 409,
-      details: expect.objectContaining({
-        reason: "newer_comment_not_delivered",
-        commentIds: [commentId],
-      }),
+      // MIR-1976: the refusal must not name the queued comment or ask the model to read it.
+      message: "A newer message is queued for your next run. Finish this run without asking a question; the message will be delivered next.",
+      details: expect.not.objectContaining({ commentIds: expect.anything() }),
     });
     expect(await interactionsSvc.listForIssue(fixture.issueId)).toEqual([]);
   });

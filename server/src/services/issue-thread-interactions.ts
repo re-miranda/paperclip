@@ -4009,12 +4009,11 @@ export function issueThreadInteractionService(
                 (comment) => !delivered.ids.has(comment.id),
               );
               if (undelivered.length > 0) {
+                // MIR-1976: naming the queued ids invited the model to read
+                // and answer a message its next run would deliver again.
                 throw conflict(
-                  "New user comments arrived after this run's context; continue after queued comments are delivered",
-                  {
-                    reason: "newer_comment_not_delivered",
-                    commentIds: undelivered.map((comment) => comment.id),
-                  },
+                  "A newer message is queued for your next run. Finish this run without asking a question; the message will be delivered next.",
+                  { reason: "newer_comment_not_delivered" },
                 );
               }
             }

@@ -12920,6 +12920,8 @@ export function issueService(db: Db) {
         limit?: number | null;
         humanOnly?: boolean;
         companyId?: string;
+        /** MIR-1976: comments still queued for the reading agent's next run. */
+        excludeCommentIds?: string[];
       },
     ) => {
       const order = opts?.order === "asc" ? "asc" : "desc";
@@ -12931,6 +12933,7 @@ export function issueService(db: Db) {
 
       const conditions = [eq(issueComments.issueId, issueId)];
       if (opts?.companyId) conditions.push(eq(issueComments.companyId, opts.companyId));
+      if (opts?.excludeCommentIds?.length) conditions.push(notInArray(issueComments.id, opts.excludeCommentIds));
       if (opts?.humanOnly) conditions.push(or(
         eq(issueComments.authorType, "user"),
         and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
@@ -12997,7 +13000,12 @@ export function issueService(db: Db) {
       );
     },
 
-    getCommentCursor: async (issueId: string) => {
+    getCommentCursor: async (issueId: string, excludeCommentIds: string[] = []) => {
+      // MIR-1976: the cursor must not point an agent at a comment it cannot read yet.
+      const visible = and(
+        eq(issueComments.issueId, issueId),
+        excludeCommentIds.length ? notInArray(issueComments.id, excludeCommentIds) : undefined,
+      );
       const [latest, countRow] = await Promise.all([
         db
           .select({
@@ -13005,7 +13013,7 @@ export function issueService(db: Db) {
             latestCommentAt: issueComments.createdAt,
           })
           .from(issueComments)
-          .where(eq(issueComments.issueId, issueId))
+          .where(visible)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(1)
           .then((rows) => rows[0] ?? null),
@@ -13014,7 +13022,7 @@ export function issueService(db: Db) {
             totalComments: sql<number>`count(*)::int`,
           })
           .from(issueComments)
-          .where(eq(issueComments.issueId, issueId))
+          .where(visible)
           .then((rows) => rows[0] ?? null),
       ]);
 

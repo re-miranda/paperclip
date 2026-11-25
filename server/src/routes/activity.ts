@@ -11,6 +11,7 @@ import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
+import { commentIdsHiddenFromAgentReader } from "../services/queued-comment-agent-visibility.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -366,7 +367,9 @@ export function activityRoutes(db: Db) {
       return;
     }
     const result = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50) : svc.forIssue(issue.id));
-    res.json(result);
+    // MIR-1976: a comment event carries a body snippet; keep it from the agent the comment is queued for.
+    const hiddenCommentIds = await commentIdsHiddenFromAgentReader(db, { companyId: issue.companyId, issueId: issue.id, reader: req.actor });
+    res.json(result.filter((event) => !hiddenCommentIds.includes(String(event.details?.commentId ?? ""))));
   });
 
   router.get("/issues/:id/runs", async (req, res) => {

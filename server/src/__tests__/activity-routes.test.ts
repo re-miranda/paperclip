@@ -61,6 +61,13 @@ vi.mock("../services/agent-action-audit.js", () => ({
   agentActionAuditService: () => mockAgentActionAuditService,
 }));
 
+/** MIR-1976: the activity route asks which comments are parked for the reading agent; this agent has no parked wake. */
+class NoParkedWakesDb {
+  select() {
+    return { from: () => ({ where: async () => [] }) };
+  }
+}
+
 async function createApp(
   actor: Record<string, unknown> = {
     type: "board",
@@ -143,7 +150,7 @@ describe("activity routes", () => {
       assigneeAgentId: "agent-1", assigneeUserId: null, status: "done",
     });
     mockActivityService.forIssue.mockResolvedValue([{ action: "issue.recovery_action_resolved", actorType: "system" }]);
-    const app = await createApp({ type: "agent", companyId: "company-1", agentId: "agent-1" });
+    const app = await createApp({ type: "agent", companyId: "company-1", agentId: "agent-1" }, new NoParkedWakesDb());
     const res = await requestApp(app, baseUrl => request(baseUrl).get("/api/issues/TEST-1/activity"));
     expect(res.status).toBe(200);
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({

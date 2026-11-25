@@ -2338,7 +2338,8 @@ A run must receive queued human direction before it creates a new task question.
 When the saved run context contains an explicit delivered-comment list, the
 server rejects `ask_user_questions` if a newer human comment is absent from that
 list. It returns `409` with `reason: "newer_comment_not_delivered"` and creates no
-pending question. The next run receives the queued comments and can ask a question
+pending question. The refusal does not name the queued comments, and an agent's
+comment reads leave out comments parked for its own next run on that task. The next run receives the queued comments and can ask a question
 if it still needs an answer. Older contexts without a delivered-comment list keep
 their existing behavior. This rule does not answer, accept, or dismiss an approval.
 
