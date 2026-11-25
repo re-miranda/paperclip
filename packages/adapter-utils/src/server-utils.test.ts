@@ -4193,3 +4193,69 @@ describe("wake continuation comment ownership", () => {
     expect(legacy).toContain(`"objective":"${objective}"`);
   });
 });
+
+describe("card-answer wake comment labels (MIR-1042)", () => {
+  const cardAnswerWake = {
+    reason: "issue_commented",
+    issue: { id: "issue-1", identifier: "MIR-1", title: "Card answer", status: "in_progress" },
+    interactionId: "card-1",
+    interactionKind: "ask_user_questions",
+    interactionStatus: "answered",
+    commentIds: ["comment-origin"],
+    latestCommentId: "comment-origin",
+    commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+    comments: [{ id: "comment-origin", body: "Please start the work", authorType: "user" }],
+    fallbackFetchNeeded: false,
+  };
+  const handledHeading = "Already handled comments, for context";
+
+  it("labels a delivered origin comment as already handled, not pending or new", () => {
+    const prompt = renderPaperclipWakePrompt({
+      ...cardAnswerWake,
+      alreadyDeliveredCommentIds: ["comment-origin"],
+    });
+    expect(prompt).toContain("- already handled comments, for context: comment-origin");
+    expect(prompt).toContain(handledHeading);
+    expect(prompt).toContain("Please start the work");
+    expect(prompt).not.toContain("- pending comments:");
+    expect(prompt).not.toContain("New comments in order:");
+    expect(prompt).not.toContain("acknowledge the latest comment");
+  });
+
+  it("keeps the pending and new labels for a comment that was never delivered", () => {
+    const prompt = renderPaperclipWakePrompt(cardAnswerWake);
+    expect(prompt).toContain("- pending comments: 1/1");
+    expect(prompt).toContain("New comments in order:");
+    expect(prompt).toContain("acknowledge the latest comment");
+    expect(prompt).not.toContain("already handled");
+    expect(prompt).not.toContain(handledHeading);
+  });
+
+  it("counts only the undelivered comment as pending in a mixed batch", () => {
+    const prompt = renderPaperclipWakePrompt({
+      ...cardAnswerWake,
+      commentIds: ["comment-origin", "comment-new"],
+      latestCommentId: "comment-new",
+      commentWindow: { requestedCount: 2, includedCount: 2, missingCount: 0 },
+      comments: [
+        ...cardAnswerWake.comments,
+        { id: "comment-new", body: "One more thing", authorType: "user" },
+      ],
+      alreadyDeliveredCommentIds: ["comment-origin"],
+    });
+    expect(prompt).toContain("- pending comments: 1/1");
+    expect(prompt).toContain("- latest comment id: comment-new");
+    expect(prompt.indexOf("New comments in order:")).toBeLessThan(prompt.indexOf("One more thing"));
+    expect(prompt.indexOf("One more thing")).toBeLessThan(prompt.indexOf(handledHeading));
+    expect(prompt.indexOf(handledHeading)).toBeLessThan(prompt.indexOf("Please start the work"));
+  });
+
+  it("ignores a handled id that is not in the wake batch", () => {
+    const prompt = renderPaperclipWakePrompt({
+      ...cardAnswerWake,
+      alreadyDeliveredCommentIds: ["comment-elsewhere"],
+    });
+    expect(prompt).toContain("- pending comments: 1/1");
+    expect(prompt).not.toContain("already handled");
+  });
+});

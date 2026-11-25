@@ -1,6 +1,7 @@
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
+import { findWakeCommentsDeliveredToCardSourceRun } from "./delivered-wake-comments.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
@@ -2269,6 +2270,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
       deletedByRunId: issueComments.deletedByRunId,
       sourceTrust: issueComments.sourceTrust,
       createdAt: issueComments.createdAt,
+      updatedAt: issueComments.updatedAt,
     })
     .from(issueComments)
     .where(
@@ -2674,6 +2676,21 @@ export async function buildPaperclipWakePayload(input: {
           notice: externalAttachmentOmissionNotice(omission),
         }))
     : [];
+  // MIR-1042: a card-answer wake re-sends the card's source comment. External
+  // chat turns keep their own answered-question contract and are left alone.
+  const alreadyDeliveredCommentIds = externalChatProvider
+    ? []
+    : await findWakeCommentsDeliveredToCardSourceRun({
+        db: input.db,
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        issueId,
+        interactionId,
+        comments: commentRows.filter((row) =>
+          comments.some((comment) => comment.id === row.id),
+        ),
+      });
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     executionContinuation: input.contextSnapshot.executionContinuation ?? null,
@@ -2841,6 +2858,7 @@ export async function buildPaperclipWakePayload(input: {
     commentIds,
     latestCommentId: commentIds[commentIds.length - 1] ?? null,
     comments,
+    alreadyDeliveredCommentIds,
     annotationDeltas,
     planReviewContext,
     documentReviewContext,

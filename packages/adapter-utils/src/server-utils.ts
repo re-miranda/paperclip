@@ -837,6 +837,8 @@ type PaperclipWakePayload = {
   commentIds: string[];
   latestCommentId: string | null;
   comments: PaperclipWakeComment[];
+  /** MIR-1042: wake comments an earlier run of this agent already received. */
+  alreadyDeliveredCommentIds: string[];
   requestedCount: number;
   includedCount: number;
   missingCount: number;
@@ -1742,6 +1744,20 @@ function normalizePaperclipExternalChatQuestionResponse(
   };
 }
 
+/**
+ * Keep only ids of comments that are in this wake's batch, so a stray id can
+ * never hide or relabel a comment the wake does not carry (MIR-1042).
+ */
+function normalizeAlreadyDeliveredCommentIds(
+  value: unknown,
+  comments: PaperclipWakeComment[],
+): string[] {
+  if (!Array.isArray(value)) return [];
+  return comments.flatMap((comment) =>
+    comment.id && value.includes(comment.id) ? [comment.id] : [],
+  );
+}
+
 export function normalizePaperclipWakePayload(
   value: unknown,
 ): PaperclipWakePayload | null {
@@ -1939,6 +1955,10 @@ export function normalizePaperclipWakePayload(
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
     comments,
+    alreadyDeliveredCommentIds: normalizeAlreadyDeliveredCommentIds(
+      payload.alreadyDeliveredCommentIds,
+      comments,
+    ),
     requestedCount: asNumber(
       commentWindow.requestedCount,
       comments.length || commentIds.length,
@@ -2336,6 +2356,14 @@ function renderPaperclipWakePromptBody(
     normalized.comments.length > 0 ||
     normalized.includedCount > 0 ||
     normalized.requestedCount > 0;
+  // MIR-1042: comments an earlier run already received are context, not a
+  // pending request. With none of them, every line below renders as before.
+  const handledCommentIds = new Set(
+    externalChatContract ? [] : normalized.alreadyDeliveredCommentIds,
+  );
+  const handledCount = handledCommentIds.size;
+  const hasPendingCommentBatch =
+    hasWakeCommentBatch && normalized.requestedCount > handledCount;
   const executionStage = normalized.executionStage;
   const recovery = normalized.recovery;
   const recoveryScoped = Boolean(
@@ -2478,10 +2506,15 @@ function renderPaperclipWakePromptBody(
   const wakeSummaryLines = [
     `- reason: ${normalized.reason ?? "unknown"}`,
     `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${normalized.issue.title}` : ""}`,
-    ...(hasWakeCommentBatch
+    ...(hasPendingCommentBatch
       ? [
-          `- pending comments: ${normalized.includedCount}/${normalized.requestedCount}`,
+          `- pending comments: ${normalized.includedCount - handledCount}/${normalized.requestedCount - handledCount}`,
           `- latest comment id: ${normalized.latestCommentId ?? "unknown"}`,
+        ]
+      : []),
+    ...(handledCount > 0
+      ? [
+          `- already handled comments, for context: ${[...handledCommentIds].join(", ")} (an earlier run of yours received them; they are not new requests)`,
         ]
       : []),
     `- fallback fetch needed: ${normalized.fallbackFetchNeeded ? "yes" : "no"}`,
@@ -2540,7 +2573,7 @@ function renderPaperclipWakePromptBody(
         "",
         "Use this wake to continue the task, applying new user direction and preserving its approval gates.",
         "This heartbeat is scoped to the issue below. Do not switch to another issue until you have handled this wake.",
-        ...(hasWakeCommentBatch
+        ...(hasPendingCommentBatch
           ? externalChatContract
             ? [
                 externalChatReaderTurn
@@ -3228,7 +3261,14 @@ function renderPaperclipWakePromptBody(
       comments.filter(({ comment }) => comment.id !== sourceCommentId),
     );
   } else {
-    appendComments("New comments in order:", comments);
+    appendComments(
+      "New comments in order:",
+      comments.filter(({ comment }) => !handledCommentIds.has(comment.id ?? "")),
+    );
+    appendComments(
+      "Already handled comments, for context (an earlier run of yours received these; they are not new requests):",
+      comments.filter(({ comment }) => handledCommentIds.has(comment.id ?? "")),
+    );
   }
 
   if (!externalChatQuestionResponseTurn) appendQuestionResponse();

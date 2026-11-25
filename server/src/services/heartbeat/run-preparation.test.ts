@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
@@ -180,5 +180,66 @@ describe("heartbeat run preparation module", () => {
     })).rejects.toBeInstanceOf(LegacyConfigurationIncompleteFailure);
     expect(secretsSvc.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
     expect(secretsSvc.resolveEnvBindings).not.toHaveBeenCalled();
+  });
+});
+
+/** Answers every query by the table it reads; any other table is empty. */
+class FakeTableRowsDb {
+  constructor(private readonly rowsByTable: Map<unknown, unknown[]>) {}
+  select() {
+    let rows: unknown[] = [];
+    const query: unknown = new Proxy({}, {
+      get: (_target, method) => {
+        if (method === "then")
+          return (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve);
+        return (table: unknown) => {
+          if (method === "from") rows = this.rowsByTable.get(table) ?? [];
+          return query;
+        };
+      },
+    });
+    return query;
+  }
+}
+
+describe("card-answer wake payload (MIR-1042)", () => {
+  const commentTime = new Date("2026-11-17T10:00:00.000Z");
+  const originComment = {
+    id: "comment-origin", issueId: "issue-1", body: "Please start the work", origin: "comment",
+    authorType: "user", authorAgentId: null, authorUserId: "user-1", presentation: null,
+    metadata: null, deletedAt: null, sourceTrust: null, createdAt: commentTime, updatedAt: commentTime,
+  };
+  const buildCardAnswerWake = (sourceRunContext: Record<string, unknown>) =>
+    buildPaperclipWakePayload({
+      db: new FakeTableRowsDb(new Map<unknown, unknown[]>([
+        [issueComments, [originComment]],
+        [issueThreadInteractions, [{ sourceRunId: "run-source" }]],
+        [heartbeatRuns, [{ contextSnapshot: sourceRunContext, startedAt: commentTime }]],
+      ])) as unknown as Db,
+      companyId: "company-1",
+      agentId: "agent-1",
+      runId: "run-answer",
+      contextSnapshot: {
+        issueId: "issue-1", wakeReason: "issue_commented", source: "issue.interaction.respond",
+        interactionId: "card-1", interactionKind: "ask_user_questions", interactionStatus: "answered",
+        wakeCommentId: "comment-origin", wakeCommentIds: ["comment-origin"],
+      },
+      issueSummary: {
+        id: "issue-1", identifier: "MIR-1", title: "Card answer", description: null,
+        status: "in_progress", priority: "medium", workMode: "standard",
+      },
+    });
+
+  it("marks the origin comment the card's source run already received", async () => {
+    const payload = await buildCardAnswerWake({
+      issueId: "issue-1",
+      executionContinuation: { messages: [{ id: "comment-origin", updatedAt: commentTime.toISOString(), deleted: false }] },
+    });
+    expect(payload).toMatchObject({ commentIds: ["comment-origin"], alreadyDeliveredCommentIds: ["comment-origin"] });
+  });
+
+  it("leaves a comment the source run never received as pending", async () => {
+    const payload = await buildCardAnswerWake({ issueId: "issue-1" });
+    expect(payload).toMatchObject({ commentIds: ["comment-origin"], alreadyDeliveredCommentIds: [] });
   });
 });
