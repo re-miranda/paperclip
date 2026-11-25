@@ -260,6 +260,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ancestors: issueAncestors,
     wakeComment: safeWakeCommentContext,
     wakeComments: safeWakeComments,
+    alreadyHandledWakeCommentIds: paperclipWakePayload?.alreadyDeliveredCommentIds,
     attachmentOmissions: paperclipWakePayload?.attachmentOmissions,
     externalChatProvider: paperclipWakePayload?.externalChatProvider,
     slackCommand: issueContext?.chatAssignedAgentId === agent.id

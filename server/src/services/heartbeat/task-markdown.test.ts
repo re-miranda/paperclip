@@ -175,4 +175,37 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).not.toContain("Implement the accepted plan");
     expect(markdown).not.toContain("old-approved-revision");
   });
+
+  it("shows an already handled wake comment as context, not as a follow-up directive (MIR-1042)", () => {
+    const wakeComments = [{ id: "comment-origin", body: "Please start the work" }];
+    const handled = buildPaperclipTaskMarkdown({
+      issue, wakeComments, alreadyHandledWakeCommentIds: ["comment-origin"],
+    })!;
+    expect(handled).toContain("Already handled wake comments, for context:");
+    expect(handled).toContain('Already handled wake comment ("comment-origin"):');
+    expect(handled).toContain("Please start the work");
+    expect(handled).not.toContain("Follow-up directive:");
+    expect(handled).not.toContain("Latest wake comment:");
+
+    const undelivered = buildPaperclipTaskMarkdown({ issue, wakeComments })!;
+    expect(undelivered).toContain("Apply the latest wake comment to the current task.");
+    expect(undelivered).not.toContain("lready handled");
+    expect(buildPaperclipTaskMarkdown({ issue, wakeComments, alreadyHandledWakeCommentIds: [] })).toBe(undelivered);
+  });
+
+  it("keeps the directive for the pending comment in a mixed wake batch (MIR-1042)", () => {
+    const markdown = buildPaperclipTaskMarkdown({
+      issue,
+      wakeComments: [
+        { id: "comment-origin", body: "Please start the work" },
+        { id: "comment-new", body: "One more thing" },
+      ],
+      alreadyHandledWakeCommentIds: ["comment-origin"],
+      includeWakeComments: false,
+    })!;
+    expect(markdown).toContain("Apply the latest wake comment to the current task.");
+    expect(markdown).not.toContain("Pending wake comments (oldest to newest):");
+    expect(markdown).toContain('Already handled wake comment ("comment-origin"):');
+    expect(markdown).not.toContain("Please start the work");
+  });
 });

@@ -74,6 +74,9 @@ export function buildPaperclipTaskMarkdown(input: {
   // Current wake events are rendered by the structured wake prompt on
   // adapter lanes. Keep the legacy default for standalone callers.
   includeWakeComments?: boolean;
+  // MIR-1042: wake comments an earlier run of this agent already received.
+  // They are shown as context, never as a follow-up directive.
+  alreadyHandledWakeCommentIds?: string[];
 }) {
   const quoteTaskScalar = (value: string) => JSON.stringify(value);
   const fenceTaskText = (value: string) => {
@@ -99,6 +102,13 @@ export function buildPaperclipTaskMarkdown(input: {
       : null);
   const effectiveWakeComments =
     wakeComments.length > 0 ? wakeComments : wakeComment ? [wakeComment] : [];
+  const handledWakeCommentIds = new Set(input.alreadyHandledWakeCommentIds ?? []);
+  const pendingWakeComments = effectiveWakeComments.filter(
+    (comment) => !handledWakeCommentIds.has(comment.id),
+  );
+  const handledWakeComments = effectiveWakeComments.filter((comment) =>
+    handledWakeCommentIds.has(comment.id),
+  );
   const renderWakeCommentBodies = input.includeWakeComments !== false;
   const rejectedPlan = input.planReview?.status === "rejected";
   const acceptedPlanContinuation =
@@ -328,7 +338,7 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
   }
-  if (effectiveWakeComments.length === 1) {
+  if (pendingWakeComments.length === 1) {
     lines.push(
       "",
       "Follow-up directive:",
@@ -336,11 +346,11 @@ export function buildPaperclipTaskMarkdown(input: {
       "",
       "Latest wake comment:",
       ...(renderWakeCommentBodies
-        ? [fenceTaskText(effectiveWakeComments[0]!.body)]
+        ? [fenceTaskText(pendingWakeComments[0]!.body)]
         : []),
     );
-    appendWakeAttachments(effectiveWakeComments[0]!);
-  } else if (effectiveWakeComments.length > 1) {
+    appendWakeAttachments(pendingWakeComments[0]!);
+  } else if (pendingWakeComments.length > 1) {
     lines.push(
       "",
       "Follow-up directive:",
@@ -348,10 +358,25 @@ export function buildPaperclipTaskMarkdown(input: {
       "",
       "Pending wake comments (oldest to newest):",
     );
-    for (const [index, comment] of effectiveWakeComments.entries()) {
+    for (const [index, comment] of pendingWakeComments.entries()) {
       lines.push(
         "",
         `Wake comment ${index + 1} (${quoteTaskScalar(comment.id)}):`,
+        ...(renderWakeCommentBodies ? [fenceTaskText(comment.body)] : []),
+      );
+      appendWakeAttachments(comment);
+    }
+  }
+  if (handledWakeComments.length > 0) {
+    lines.push(
+      "",
+      "Already handled wake comments, for context:",
+      "An earlier run of yours received these before it asked its question. They are repeated with the answer and are not new requests.",
+    );
+    for (const comment of handledWakeComments) {
+      lines.push(
+        "",
+        `Already handled wake comment (${quoteTaskScalar(comment.id)}):`,
         ...(renderWakeCommentBodies ? [fenceTaskText(comment.body)] : []),
       );
       appendWakeAttachments(comment);

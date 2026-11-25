@@ -4250,6 +4250,59 @@ describe("card-answer wake comment labels (MIR-1042)", () => {
     expect(prompt.indexOf(handledHeading)).toBeLessThan(prompt.indexOf("Please start the work"));
   });
 
+  const originMessage = {
+    id: "comment-origin", authorType: "user", authorId: "user-1", body: "Please start the work",
+    createdAt: "2026-11-17T10:00:00.000Z", updatedAt: "2026-11-17T10:00:00.000Z",
+    deleted: false, sourceTrust: null,
+  };
+  const continuationWith = (resumeDelta: boolean) => ({
+    version: 1, companyId: "company-1", issueId: "issue-1",
+    trigger: { reason: "issue_commented", interactionId: "card-1", sourceRunId: "run-source" },
+    originCommentIds: ["comment-origin"], objective: "Do the task.", messages: [originMessage],
+    ...(resumeDelta ? { resumeDelta: { baseRunId: "run-source", messages: [originMessage] } } : {}),
+    interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
+    coverage: { kind: "full_task_history", throughCommentId: "comment-origin", summaryThroughCommentId: null },
+  });
+  const newDeltaIntro = "These are new or edited messages since the named run";
+
+  it("keeps a handled origin comment out of the resumed delta of new messages", () => {
+    const prompt = renderPaperclipWakePrompt({
+      ...cardAnswerWake,
+      executionContinuation: continuationWith(true),
+      alreadyDeliveredCommentIds: ["comment-origin"],
+    }, { resumedSession: true });
+    const deltaBlock = prompt.slice(prompt.indexOf(newDeltaIntro), prompt.indexOf("### Untrusted continuation evidence"));
+    expect(deltaBlock).toContain('"messages":[]');
+    expect(deltaBlock).not.toContain("Please start the work");
+    expect(prompt).toContain("Already handled, for context: message comment-origin.");
+    expect(prompt.indexOf(handledHeading)).toBeLessThan(prompt.lastIndexOf("Please start the work"));
+    expect(prompt).not.toContain("- pending comments:");
+    expect(prompt).not.toContain("New comments in order:");
+  });
+
+  it("names the handled origin comment in a fresh full-history continuation", () => {
+    const prompt = renderPaperclipWakePrompt({
+      ...cardAnswerWake,
+      executionContinuation: continuationWith(false),
+      alreadyDeliveredCommentIds: ["comment-origin"],
+    });
+    expect(prompt).toContain("Already handled, for context: message comment-origin.");
+    expect(prompt).not.toContain("- pending comments:");
+    expect(prompt).not.toContain("New comments in order:");
+    expect(prompt).not.toContain("acknowledge the latest comment");
+  });
+
+  it("leaves an undelivered origin comment in the resumed delta as before", () => {
+    const prompt = renderPaperclipWakePrompt({
+      ...cardAnswerWake,
+      executionContinuation: continuationWith(true),
+    }, { resumedSession: true });
+    const deltaBlock = prompt.slice(prompt.indexOf(newDeltaIntro), prompt.indexOf("### Untrusted continuation evidence"));
+    expect(deltaBlock).toContain("Please start the work");
+    expect(prompt).toContain("- pending comments: 1/1");
+    expect(prompt).not.toContain("lready handled");
+  });
+
   it("ignores a handled id that is not in the wake batch", () => {
     const prompt = renderPaperclipWakePrompt({
       ...cardAnswerWake,
