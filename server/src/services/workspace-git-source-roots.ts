@@ -71,7 +71,9 @@ export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancest
     if (!source.isDirectory() || source.isSymbolicLink()) throw invalid();
     root = await fs.realpath(root);
     marker = path.join(root, ".git"); markerEntry = await entry(marker);
-    if (markerEntry) break;
+    // MIR-2175: Codex leaves an empty placeholder .git behind when its sandboxed command is killed. No entries means
+    // no Git data to prove, so it counts as absent: the bare-layout guard and the ancestor walk still apply.
+    if (markerEntry && !(markerEntry.isDirectory() && !markerEntry.isSymbolicLink() && await withoutEntries(marker))) break;
     if (await entry(path.join(root, "objects")) && await entry(path.join(root, "HEAD"))) throw invalid();
     if (!options.ancestors || path.dirname(root) === root) return null;
     root = path.dirname(root);
@@ -79,9 +81,6 @@ export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancest
   const metadata: Metadata[] = [];
   let gitDirectory: Identity;
   if (markerEntry.isDirectory() && !markerEntry.isSymbolicLink()) {
-    // MIR-2175: Codex leaves an empty placeholder .git behind when its sandboxed command is killed.
-    // No entries means no Git data to prove, so it is "not a repository", like the ignore-only fragment below.
-    if (await withoutEntries(marker)) return null;
     if (!await entry(path.join(marker, "objects")) && await onlyEntry(marker, "info")) {
       const info = path.join(marker, "info"), infoEntry = await entry(info);
       if (infoEntry?.isDirectory() && !infoEntry.isSymbolicLink() && await onlyEntry(info, "exclude")) {
