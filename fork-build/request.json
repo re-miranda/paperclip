@@ -1,9 +1,14 @@
 {
-  "sha": "a168c2ee516d0d02a25826d3f946d630e2c78530",
-  "label": "fix6",
-  "version": "2026.1106.0",
+  "sha": "fa7a9c8de1b00a70b7c842c90b7d2231bbf04c07",
+  "label": "fix6-1117",
+  "version": "2026.1117.0",
   "tests": [
     "packages/adapters/claude-local/src/server/parse.test.ts",
-    "packages/adapters/claude-local/src/server/execute.max-turns-classification.test.ts"
+    "packages/adapters/claude-local/src/server/execute.max-turns-classification.test.ts",
+    "server/src/__tests__/paperclip-skill-utils.test.ts",
+    "server/src/__tests__/issue-queued-comments-routes.test.ts",
+    "server/src/__tests__/activity-routes.test.ts",
+    "server/src/services/native-runtime/runner-api.integration.test.ts",
+    "server/src/__tests__/heartbeat-comment-wake-batching.test.ts"
   ]
 }
