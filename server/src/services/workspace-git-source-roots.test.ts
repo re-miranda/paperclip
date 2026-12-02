@@ -55,6 +55,20 @@ describe("Git physical source roots", () => {
     await fs.symlink("administration", path.join(linked, ".git")); await fs.writeFile(path.join(file, ".git"), "");
     for (const cwd of [linked, file]) await expect(readWorkspaceGitSourceRoots(cwd)).rejects.toThrow("workspace_git_source_unproven");
   });
+  it("still refuses a bare repository that has an entry-less placeholder .git beside it", async () => {
+    const cwd = path.join(root, "bare-task");
+    await git(root, "init", "--bare", cwd); await fs.mkdir(path.join(cwd, ".git"));
+    for (const ancestors of [false, true]) await expect(readWorkspaceGitSourceRoots(cwd, { ancestors })).rejects.toThrow("workspace_git_source_unproven");
+  });
+  it("proves the parent repository past an entry-less placeholder .git in a child folder", async () => {
+    const source = await repository(), cwd = path.join(source, "service");
+    await fs.mkdir(cwd);
+    const expected = await readWorkspaceGitSourceRoots(cwd, { ancestors: true });
+    await fs.mkdir(path.join(cwd, ".git"));
+    expect(expected).toMatchObject({ root: source });
+    expect(await readWorkspaceGitSourceRoots(cwd, { ancestors: true })).toEqual(expected);
+    expect(await readWorkspaceGitSourceRoots(cwd)).toBeNull();
+  });
   it.each([
     { cwd: "/source/a", providerRef: null, paths: ["/source/a"] },
     { cwd: null, providerRef: "/source/a", paths: ["/source/a"] },
