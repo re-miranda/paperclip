@@ -38,6 +38,23 @@ describe("Git physical source roots", () => {
     await fs.mkdir(path.join(marker, "objects"));
     expect(await readWorkspaceGitSourceRoots(cwd)).toMatchObject({ objectDirectories: [{ path: path.join(marker, "objects") }] });
   });
+  it.each([false, true])("treats an entry-less placeholder .git as no repository (ancestors %s)", async ancestors => {
+    const holder = path.join(root, "placeholder-task"), marker = path.join(holder, ".git");
+    const cwd = ancestors ? path.join(holder, "nested", "service") : holder;
+    await fs.mkdir(cwd, { recursive: true });
+    for (const name of [".git", ".codex", ".agents", ".aws"]) await fs.mkdir(path.join(holder, name));
+    expect(await readWorkspaceGitSourceRoots(cwd, { ancestors })).toBeNull();
+    await fs.writeFile(path.join(marker, "HEAD"), "ref: refs/heads/main\n");
+    await expect(readWorkspaceGitSourceRoots(cwd, { ancestors })).rejects.toThrow("workspace_git_source_unproven");
+    await fs.rm(path.join(marker, "HEAD")); await fs.mkdir(path.join(marker, "refs"));
+    await expect(readWorkspaceGitSourceRoots(cwd, { ancestors })).rejects.toThrow("workspace_git_source_unproven");
+  });
+  it("still refuses a .git link to an entry-less directory and a zero-byte .git file", async () => {
+    const linked = path.join(root, "linked-task"), file = path.join(root, "file-task");
+    await fs.mkdir(path.join(linked, "administration"), { recursive: true }); await fs.mkdir(file);
+    await fs.symlink("administration", path.join(linked, ".git")); await fs.writeFile(path.join(file, ".git"), "");
+    for (const cwd of [linked, file]) await expect(readWorkspaceGitSourceRoots(cwd)).rejects.toThrow("workspace_git_source_unproven");
+  });
   it.each([
     { cwd: "/source/a", providerRef: null, paths: ["/source/a"] },
     { cwd: null, providerRef: "/source/a", paths: ["/source/a"] },
