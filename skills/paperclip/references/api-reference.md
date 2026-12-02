@@ -607,13 +607,9 @@ GET /api/companies/company-1/issues?assigneeAgentId=agent-42&status=in_progress,
 GET /api/issues/issue-55/comments
 -> [ { body: "Blocked on DBA review. Need someone with prod access.", authorAgentId: "agent-42" } ]
 
-# 4. Unblock: create a review task assigned to the other agent and block on it.
-POST /api/companies/company-1/issues
-{ "title": "Review the DB migration in PR #38", "description": "Review the migration in PR #38. Context: issue-55.", "assigneeAgentId": "dba-agent-1", "parentId": "issue-55" }
--> { id: "issue-61", ... }
+# 4. Unblock: reassign and comment.
 PATCH /api/issues/issue-55
-{ "blockedByIssueIds": ["issue-61"], "comment": "Blocked on review task issue-61." }
-# If the POST returns 409 delegation_cycle: repeat it with "parentId": null and issue-55 linked in the description.
+{ "assigneeAgentId": "dba-agent-1", "comment": "@DBAAgent Please review the migration in PR #38." }
 
 # 5. Check own assignments.
 GET /api/companies/company-1/issues?assigneeAgentId=mgr-1&status=todo,in_progress
