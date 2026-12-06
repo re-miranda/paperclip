@@ -307,6 +307,25 @@ export function createIssueReviewPathClassifier(
   return (issue) => reviewPaths(index, issue);
 }
 
+/**
+ * A review assigned to a person is watched only while a card (an interaction
+ * or an approval) waits for them. The assignment alone, or a user listed as
+ * participant, leaves nobody told what to do, so those paths do not cover the
+ * review (MIR-2730). Paths of other kinds, such as a monitor or a recovery
+ * task, still cover it.
+ *
+ * Example: assigned to a user, no card -> `human_reviewer` is dropped.
+ */
+export function withoutUncardedHumanPaths(
+  issue: Pick<IssueLivenessIssueInput, "assigneeUserId">,
+  paths: IssueReviewPathFact[],
+): IssueReviewPathFact[] {
+  if (!issue.assigneeUserId) return paths;
+  if (paths.some((path) => path.kind === "interaction" || path.kind === "approval")) return paths;
+  return paths.filter((path) =>
+    path.kind !== "human_reviewer" && !(path.kind === "execution_participant" && path.userId));
+}
+
 function reviewPaths(
   index: IssueGraphLivenessIndex,
   issue: IssueLivenessIssueInput,

@@ -376,6 +376,7 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  reviewCapBlocksParticipantWake,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -15815,6 +15816,21 @@ export function issueRoutes(
               });
             }
 
+            if (transition.systemNote) {
+              // Same transaction as the verdict, so the worker never sees a
+              // capped task without the note that explains the blocked round.
+              await svc.addComment(updated.id, transition.systemNote, {}, {
+                authorType: "system",
+                presentation: {
+                  kind: "system_notice",
+                  tone: "warning",
+                  title: "Review cap reached",
+                  detailsDefaultOpen: false,
+                  density: "compact",
+                },
+              }, tx);
+            }
+
             if (shouldRelayStop) {
               stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(
                 updated,
@@ -16746,6 +16762,7 @@ export function issueRoutes(
               issueAtCommentStart: existing,
               reopened,
               currentStatus: issue.status,
+              reviewCapBlocksWake: reviewCapBlocksParticipantWake(issue),
             });
 
           if (
@@ -20157,6 +20174,7 @@ export function issueRoutes(
           issueAtCommentStart: issue,
           reopened,
           currentStatus: wakeIssueSnapshot.status,
+          reviewCapBlocksWake: reviewCapBlocksParticipantWake(wakeIssueSnapshot),
         });
         if (assigneeId && !goalCommentSteered && shouldWakeAssigneeForComment) {
           if (reopened) {

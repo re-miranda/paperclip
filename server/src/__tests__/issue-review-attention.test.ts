@@ -155,12 +155,6 @@ describeEmbeddedPostgres("issue review attention", () => {
       monitorNextCheckAt: new Date(Date.now() + 60_000),
       executionPolicy: { monitor: { maxAttempts: 3 } },
     });
-    const humanIssueId = await insertReview({
-      companyId,
-      agentId,
-      identifier: "RVA-5",
-      assigneeUserId: "board-user",
-    });
     const participantIssueId = await insertReview({
       companyId,
       agentId,
@@ -225,7 +219,6 @@ describeEmbeddedPostgres("issue review attention", () => {
       [humanOnlyInteractionIssueId, "interaction"],
       [approvalIssueId, "approval"],
       [monitorIssueId, "monitor"],
-      [humanIssueId, "human_reviewer"],
       [participantIssueId, "execution_participant"],
       [activeRunIssueId, "active_run"],
       [recoveryIssueId, "recovery"],
@@ -243,6 +236,42 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(byId.get(humanOnlyInteractionIssueId)?.paths).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "interaction", responder: "Board" }),
     ]));
+  });
+
+  it("does not call a review covered when it is assigned to a person and no card waits for them (MIR-2730)", async () => {
+    const { companyId, agentId } = await seed();
+    const assigneeUserId = "board-user";
+    const bareIssueId = await insertReview({ companyId, agentId, identifier: "RVA-5", assigneeUserId });
+    const participantIssueId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-5P",
+      assigneeUserId,
+      executionState: { status: "pending", currentParticipant: { type: "user", userId: assigneeUserId } },
+    });
+    const cardIssueId = await insertReview({ companyId, agentId, identifier: "RVA-5C", assigneeUserId });
+    await db.insert(issueThreadInteractions).values({
+      companyId,
+      issueId: cardIssueId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only",
+      resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested",
+      payload: { version: 1, prompt: "Accept this work?" },
+    });
+
+    const rows = await svc.list(companyId, { status: "in_review" });
+    const byId = new Map(rows.map((row) => [row.id, row.reviewAttention]));
+
+    expect(byId.get(bareIssueId)).toMatchObject({ state: "stalled", paths: [] });
+    expect(byId.get(participantIssueId)).toMatchObject({ state: "stalled", paths: [] });
+    expect(byId.get(cardIssueId)).toMatchObject({
+      state: "covered",
+      paths: expect.arrayContaining([expect.objectContaining({ kind: "interaction" })]),
+    });
   });
 
   it("does not let a transiently skipped recovery consume its fingerprint", async () => {

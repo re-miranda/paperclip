@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, stripMonitorFromExecutionPolicy } from "../services/issue-execution-policy.ts";
+import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, reviewCapBlocksParticipantWake, stripMonitorFromExecutionPolicy } from "../services/issue-execution-policy.ts";
 import type { IssueExecutionPolicy, IssueExecutionState } from "@paperclipai/shared";
 import { buildExecutionPolicy } from "../../../ui/src/lib/issue-execution-policy.ts";
 
@@ -2112,7 +2112,7 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("escalates the pending stage to the responsible human at the round cap", () => {
+  it("returns the verdict at the round cap to the worker, with a cap note and no human hand-off (MIR-2753)", () => {
     const result = applyIssueExecutionPolicyTransition({
       issue: reviewPendingIssue({}, { changesRequestedCount: 2 }),
       policy,
@@ -2122,17 +2122,137 @@ describe("review round circuit breaker", () => {
       commentBody: "Round three feedback — still not converging",
     });
 
-    // The decision is still recorded, but the stage stays pending with the
-    // responsible human as participant instead of bouncing to the executor.
     expect(result.decision).toMatchObject({ outcome: "changes_requested" });
-    expect(result.patch.status).toBe("in_review");
-    expect(result.patch.assigneeAgentId).toBeNull();
-    expect(result.patch.assigneeUserId).toBe(boardUserId);
+    expect(result.patch.status).toBe("in_progress");
+    expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(result.patch.assigneeUserId).toBeNull();
     expect(result.patch.executionState).toMatchObject({
-      status: "pending",
-      currentStageId: reviewStageId,
-      currentParticipant: { type: "user", userId: boardUserId },
+      status: "changes_requested",
       changesRequestedCount: 3,
+    });
+    expect(result.systemNote).toBe(
+      "Review cap reached (3/3); a new review round is blocked unless the cap is raised.",
+    );
+  });
+
+  it("adds no cap note before the cap is reached", () => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: reviewPendingIssue({}, { changesRequestedCount: 1 }),
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Round two feedback",
+    });
+
+    expect(result.patch.executionState).toMatchObject({ changesRequestedCount: 2 });
+    expect(result.systemNote).toBeUndefined();
+  });
+
+  describe("a worker returning to review at the cap", () => {
+    function cappedIssue(executionPolicy: IssueExecutionPolicy, count: number) {
+      return {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        responsibleUserId: boardUserId,
+        executionPolicy,
+        executionState: {
+          status: "changes_requested",
+          currentStageId: executionPolicy.stages[0].id,
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: qaAgentId },
+          returnAssignee: { type: "agent", agentId: coderAgentId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: "changes_requested",
+          changesRequestedCount: count,
+        },
+      };
+    }
+
+    function resubmit(issue: ReturnType<typeof cappedIssue>, withPolicy: IssueExecutionPolicy, requestedStatus = "done") {
+      return applyIssueExecutionPolicyTransition({
+        issue,
+        policy: withPolicy,
+        requestedStatus,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "Fixed the findings",
+      });
+    }
+
+    it.each(["done", "in_review"])("refuses a round-4 submission with status %s and names the cap and the counts", (status) => {
+      expect(() => resubmit(cappedIssue(policy, 3), policy, status)).toThrow(
+        /Review cap reached \(3\/3\).*maxReviewRounds above 3/,
+      );
+    });
+
+    it("tags the refusal so a caller can tell it from other 422s", () => {
+      expect.assertions(2);
+      try {
+        resubmit(cappedIssue(policy, 3), policy);
+      } catch (error) {
+        expect((error as { status?: number }).status).toBe(422);
+        expect((error as { details?: unknown }).details).toMatchObject({ code: "review_cap_reached" });
+      }
+    });
+
+    it("lets one more round start once maxReviewRounds is raised above the count", () => {
+      const raised = normalizeIssueExecutionPolicy({ ...policy, maxReviewRounds: 4 })!;
+      const result = resubmit(cappedIssue(raised, 3), raised);
+
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.executionState).toMatchObject({ status: "pending", changesRequestedCount: 3 });
+    });
+
+    it("refuses again when the raised cap is used up too", () => {
+      const raised = normalizeIssueExecutionPolicy({ ...policy, maxReviewRounds: 4 })!;
+      expect(() => resubmit(cappedIssue(raised, 4), raised)).toThrow(/Review cap reached \(4\/4\)/);
+    });
+
+    it("starts a round after a human decision reset the counter", () => {
+      const result = resubmit(cappedIssue(policy, 0), policy);
+
+      expect(result.patch.status).toBe("in_review");
+    });
+
+    it("does not refuse a first submission that has no changes-requested history", () => {
+      const result = applyIssueExecutionPolicyTransition({
+        issue: { status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null, executionPolicy: policy, executionState: null },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+      });
+
+      expect(result.patch.status).toBe("in_review");
+    });
+  });
+
+  describe("reviewCapBlocksParticipantWake", () => {
+    const pending = (count: number, participant: Record<string, unknown>) => ({
+      executionPolicy: policy,
+      executionState: reviewPendingIssue({}, { changesRequestedCount: count, currentParticipant: participant }).executionState,
+    });
+
+    it("blocks the wake of an agent reviewer once the cap is used up", () => {
+      expect(reviewCapBlocksParticipantWake(pending(3, { type: "agent", agentId: qaAgentId }))).toBe(true);
+    });
+
+    it("keeps waking the reviewer while rounds remain", () => {
+      expect(reviewCapBlocksParticipantWake(pending(2, { type: "agent", agentId: qaAgentId }))).toBe(false);
+    });
+
+    it("leaves a human participant and a task without review state alone", () => {
+      expect(reviewCapBlocksParticipantWake(pending(3, { type: "user", userId: boardUserId }))).toBe(false);
+      expect(reviewCapBlocksParticipantWake({ executionPolicy: policy, executionState: null })).toBe(false);
+    });
+
+    it("follows a raised maxReviewRounds", () => {
+      const raised = normalizeIssueExecutionPolicy({ ...policy, maxReviewRounds: 4 })!;
+      expect(reviewCapBlocksParticipantWake({ ...pending(3, { type: "agent", agentId: qaAgentId }), executionPolicy: raised })).toBe(false);
     });
   });
 
@@ -2263,7 +2383,7 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("keeps handing back to the executor when no responsible human exists", () => {
+  it("keeps handing back to the executor past the cap, with the real counts in the note", () => {
     const result = applyIssueExecutionPolicyTransition({
       issue: reviewPendingIssue({ responsibleUserId: null }, { changesRequestedCount: 9 }),
       policy,
@@ -2279,6 +2399,7 @@ describe("review round circuit breaker", () => {
       status: "changes_requested",
       changesRequestedCount: 10,
     });
+    expect(result.systemNote).toContain("(10/3)");
   });
 
   it("honors a policy maxReviewRounds override", () => {
@@ -2314,11 +2435,9 @@ describe("review round circuit breaker", () => {
       commentBody: "First and only agent round",
     });
 
-    expect(result.patch.assigneeUserId).toBe(boardUserId);
-    expect(result.patch.executionState).toMatchObject({
-      status: "pending",
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 1,
-    });
+    expect(result.patch.status).toBe("in_progress");
+    expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(result.patch.executionState).toMatchObject({ status: "changes_requested", changesRequestedCount: 1 });
+    expect(result.systemNote).toContain("(1/1)");
   });
 });

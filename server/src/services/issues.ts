@@ -261,6 +261,7 @@ import {
 import {
   classifyIssueGraphLiveness,
   createIssueReviewPathClassifier,
+  withoutUncardedHumanPaths,
   type IssueGraphLivenessInput,
   type IssueLivenessFinding,
 } from "./recovery/issue-graph-liveness.js";
@@ -5217,7 +5218,8 @@ async function listIssueReviewAttentionMap(
   // One index of the agents and paths for every review of the request.
   const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
   for (const [reviewIndex, issue] of reviewIssues.entries()) {
-    const pathFacts = reviewPathsOf(livenessInput.issues[reviewIndex]!);
+    const reviewInput = livenessInput.issues[reviewIndex]!;
+    const pathFacts = withoutUncardedHumanPaths(reviewInput, reviewPathsOf(reviewInput));
     const paths: IssueReviewAttentionPath[] = pathFacts.map((path) => {
       const interactionAudience =
         path.kind === "interaction" && path.ref

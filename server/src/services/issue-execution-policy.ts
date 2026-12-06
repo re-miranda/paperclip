@@ -59,12 +59,15 @@ type TransitionResult = {
   patch: Record<string, unknown>;
   decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
+  /** Plain-text system comment the caller posts on the task in the same write (MIR-2753). */
+  systemNote?: string;
 };
 
 /**
- * Consecutive agent-initiated changes-requested rounds tolerated on one stage
- * before the pending review escalates to the responsible human. Policies can
- * override via `maxReviewRounds`; human decisions always reset the counter.
+ * Consecutive agent-initiated changes-requested rounds tolerated on one stage.
+ * At the cap the verdict still returns to the worker; only the next review
+ * round is refused (MIR-2753). Policies can override via `maxReviewRounds`;
+ * human decisions always reset the counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
@@ -446,17 +449,39 @@ function resolveMaxReviewRounds(policy: IssueExecutionPolicy | null): number {
   return typeof configured === "number" && configured > 0 ? configured : DEFAULT_MAX_REVIEW_ROUNDS;
 }
 
+function reviewCapReachedNote(count: number, max: number): string {
+  return `Review cap reached (${count}/${max}); a new review round is blocked unless the cap is raised.`;
+}
+
 /**
- * The human a review stage escalates to when agents exhaust their
- * changes-requested rounds. Without one the loop keeps handing back to the
- * return assignee (pre-existing behavior) rather than stalling the stage.
+ * Refuses a worker's return to review once the cap is used up. The verdict at
+ * the cap goes to the worker as on every earlier round; only the next round is
+ * blocked, so the worker sees why and can ask for a raised cap (MIR-2753).
+ *
+ * Example: count 3 with the default cap 3 throws; raising `maxReviewRounds`
+ * to 4 lets one more round start.
  */
-function reviewEscalationUserId(issue: IssueLike): string | null {
-  const responsible = issue.responsibleUserId?.trim();
-  if (responsible) return responsible;
-  const creator = issue.createdByUserId?.trim();
-  if (creator) return creator;
-  return null;
+function assertReviewRoundAllowed(state: IssueExecutionState | null, policy: IssueExecutionPolicy): void {
+  const count = state?.changesRequestedCount ?? 0;
+  const max = resolveMaxReviewRounds(policy);
+  if (state?.status !== CHANGES_REQUESTED_STATUS || count < max) return;
+  throw unprocessable(
+    `Review cap reached (${count}/${max}): a new review round is blocked. ` +
+      `Raise executionPolicy.maxReviewRounds above ${count} to allow another round, or have a human decide the review.`,
+    { code: "review_cap_reached", changesRequestedCount: count, maxReviewRounds: max },
+  );
+}
+
+/**
+ * True when a pending review sits with an agent participant after the cap was
+ * used up. A comment must not wake that participant: no new round is allowed,
+ * so the wake would only repeat the verdict (MIR-2730).
+ */
+export function reviewCapBlocksParticipantWake(issue: Pick<IssueLike, "executionState" | "executionPolicy">): boolean {
+  const state = parseIssueExecutionState(issue.executionState ?? null);
+  if (state?.status !== PENDING_STATUS || state.currentParticipant?.type !== "agent") return false;
+  const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+  return (state.changesRequestedCount ?? 0) >= resolveMaxReviewRounds(policy);
 }
 
 function findStageById(policy: IssueExecutionPolicy, stageId: string | null | undefined) {
@@ -881,31 +906,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // unattended agent↔agent ping-pong, not to limit human review.
         const actorIsHuman = actor?.type === "user";
         const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
-        if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
-          const escalationUserId = reviewEscalationUserId(input.issue);
-          if (escalationUserId) {
-            // Rounds exhausted: keep the stage pending but hand it to the
-            // responsible human instead of bouncing back to the implementer.
-            // The recorded changes-requested decision carries the reviewer's
-            // reasoning; the human approves, requests changes (resetting the
-            // counter), or re-scopes.
-            buildPendingStagePatch({
-              patch,
-              previous: existingState,
-              policy: input.policy,
-              stage: activeStage,
-              participant: { type: "user", agentId: null, userId: escalationUserId },
-              returnAssignee: existingState.returnAssignee,
-              reviewRequest: effectiveReviewRequest,
-              changesRequestedCount: nextRounds,
-            });
-            return {
-              patch,
-              decision,
-              workflowControlledAssignment: true,
-            };
-          }
-        }
+        const maxRounds = resolveMaxReviewRounds(input.policy);
         patch.status = "in_progress";
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
         patch.executionState = buildChangesRequestedState(existingState, activeStage, nextRounds);
@@ -913,6 +914,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           patch,
           decision,
           workflowControlledAssignment: true,
+          ...(nextRounds >= maxRounds ? { systemNote: reviewCapReachedNote(nextRounds, maxRounds) } : {}),
         };
       }
     }
@@ -1037,6 +1039,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   if (!participant) {
     throw unprocessable(`No eligible ${pendingStage.type} participant is configured for this issue`);
   }
+  // Checked once a review round would really start, so a self-review stage the
+  // loop above skips is never refused for a cap it does not use.
+  assertReviewRoundAllowed(existingState, input.policy);
 
   buildPendingStagePatch({
     patch,
