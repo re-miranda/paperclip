@@ -1,7 +1,7 @@
 {
-  "sha": "d5c7ccb70251c7a6609fdfe9af4fd98df4474726",
-  "label": "fix6-1117",
-  "version": "2026.1117.0",
+  "sha": "0d19a4d936767a81e35ec1043c37c435a89bf1ad",
+  "label": "emptygit-1202",
+  "version": "2026.1202.0",
   "tests": [
     "packages/adapters/claude-local/src/server/parse.test.ts",
     "packages/adapters/claude-local/src/server/execute.max-turns-classification.test.ts",
@@ -9,6 +9,7 @@
     "server/src/__tests__/issue-queued-comments-routes.test.ts",
     "server/src/__tests__/activity-routes.test.ts",
     "server/src/services/native-runtime/runner-api.integration.test.ts",
-    "server/src/__tests__/heartbeat-comment-wake-batching.test.ts"
+    "server/src/__tests__/heartbeat-comment-wake-batching.test.ts",
+    "server/src/services/workspace-git-source-roots.test.ts"
   ]
 }
