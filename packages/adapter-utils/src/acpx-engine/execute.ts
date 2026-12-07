@@ -473,6 +473,18 @@ export interface AcpxEngineExecutorOptions {
   forwardRuntimeToolsEnv?: boolean;
 }
 
+/**
+ * Remove the `PAPERCLIP_RUNTIME_TOOLS_*` variables that `buildRuntimeToolsEnv`
+ * produced for these tools from a launch env, leaving every other key alone.
+ * Example: `withholdRuntimeToolsEnv(env, tools)` drops the token from `env`.
+ */
+function withholdRuntimeToolsEnv(
+  env: Record<string, string>,
+  runtimeTools: AdapterExecutionContext["runtimeTools"],
+): void {
+  for (const key of Object.keys(buildRuntimeToolsEnv(runtimeTools))) delete env[key];
+}
+
 interface AcpxPreparedRuntime {
   acpxAgent: string;
   coalescePlaceholderToolUpdates: boolean;
@@ -2271,6 +2283,10 @@ async function buildRuntime(input: {
     executionTarget?.kind === "remote" &&
     (executionTarget.transport === "sandbox" ? Boolean(executionTarget.runner) : executionTarget.spec.useHostAuth === false && Boolean(config.managedAiConnection)) &&
     Boolean(agentCommandShell);
+  // The remote process-session launcher can write the whole launch env to a
+  // file under the session directory (a large envelope goes to command.b64), and
+  // the run token must never reach a file. Keep it off that lane (MIR-2855).
+  if (useRemoteProcessSession) withholdRuntimeToolsEnv(env, input.ctx.runtimeTools);
   if (acpxAgent === "gemini" && agentCommandShell) {
     const normalized = await normalizeGeminiAcpCommandShell(
       agentCommandShell,

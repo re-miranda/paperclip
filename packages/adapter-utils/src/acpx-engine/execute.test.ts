@@ -2137,6 +2137,15 @@ describe("shared ACPX engine runtime behavior", () => {
       tools: ["connections_search", "connection_request"],
     };
   }
+  async function filesContaining(dir: string, needle: string): Promise<string[]> {
+    const entries = (await fs.readdir(dir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
+    const hits: string[] = [];
+    for (const entry of entries) {
+      const file = path.join(entry.parentPath, entry.name);
+      if ((await fs.readFile(file, "utf8")).includes(needle)) hits.push(file);
+    }
+    return hits;
+  }
   const sessionEnvOf = (run: { sessionInputs: Record<string, unknown>[] }) =>
     (run.sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
 
@@ -2156,6 +2165,41 @@ describe("shared ACPX engine runtime behavior", () => {
 
     const noTools = await runExecutor(config, { forwardRuntimeToolsEnv: true });
     expect(Object.keys(sessionEnvOf(noTools)).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+  });
+
+  // The remote process-session launcher writes a large launch env to a file, so
+  // the run token must not be in that env at all (MIR-2855, reviewer P1).
+  it("withholds the runtime tool token from a remote process-session launch and from every file", async () => {
+    const root = await makeTempRoot();
+    const remoteCwd = path.join(root, "remote-workspace");
+    await fs.mkdir(remoteCwd, { recursive: true });
+    // Built at run time: the launch stages the working tree, which includes this
+    // file, so a literal token here would be found by the scan below.
+    const token = ["tok", "remote", "secret"].join("-");
+    const run = await runExecutor(
+      {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir: path.join(root, "state"),
+        env: { LARGE_CONTEXT: "x".repeat(110_000) },
+      },
+      {
+        authToken: "real-run-jwt",
+        runtimeTools: runtimeToolsFor(token),
+        forwardRuntimeToolsEnv: true,
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: createLocalSandboxRunner(),
+        },
+      },
+    );
+    const env = sessionEnvOf(run);
+    expect(Object.keys(env).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+    expect(env.LARGE_CONTEXT).toHaveLength(110_000);
+    expect(await filesContaining(root, token)).toEqual([]);
   });
 
   it("keeps the session key when only the runtime tool token changes", async () => {
