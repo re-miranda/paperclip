@@ -2285,7 +2285,8 @@ async function buildRuntime(input: {
     Boolean(agentCommandShell);
   // The remote process-session launcher can write the whole launch env to a
   // file under the session directory (a large envelope goes to command.b64), and
-  // the run token must never reach a file. Keep it off that lane (MIR-2855).
+  // the run token must never reach a file. Keep it out of this env and hand it to
+  // the launcher as `secretEnv`, which travels only as a launch variable (MIR-2855).
   if (useRemoteProcessSession) withholdRuntimeToolsEnv(env, input.ctx.runtimeTools);
   if (acpxAgent === "gemini" && agentCommandShell) {
     const normalized = await normalizeGeminiAcpCommandShell(
@@ -2592,6 +2593,7 @@ async function buildRuntime(input: {
           getRuntimeParentContext: input.getRuntimeParentContext,
           runtimeSpan: input.runtimeSpan,
           streamOutputViaSession: streamAgentSessionOutput,
+          secretEnv: input.deps.forwardRuntimeToolsEnv ? buildRuntimeToolsEnv(input.ctx.runtimeTools) : undefined,
         }),
       measureBridgeStep: (step, run) =>
         measureStartupStep(input.ctx, nowMs, step, run, concurrentBridgeStepMetrics),

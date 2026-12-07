@@ -2168,14 +2168,26 @@ describe("shared ACPX engine runtime behavior", () => {
   });
 
   // The remote process-session launcher writes a large launch env to a file, so
-  // the run token must not be in that env at all (MIR-2855, reviewer P1).
-  it("withholds the runtime tool token from a remote process-session launch and from every file", async () => {
+  // the run token must not be in that env. It reaches the launcher as a separate
+  // small launch variable instead (MIR-2855, reviewer P1 on both rounds).
+  it("hands the runtime tool token to a remote process-session launch as a launch variable, never a file", async () => {
     const root = await makeTempRoot();
     const remoteCwd = path.join(root, "remote-workspace");
     await fs.mkdir(remoteCwd, { recursive: true });
     // Built at run time: the launch stages the working tree, which includes this
     // file, so a literal token here would be found by the scan below.
     const token = ["tok", "remote", "secret"].join("-");
+    const delegate = createLocalSandboxRunner();
+    const secretLaunchEnvs: string[] = [];
+    const recordingRunner = {
+      execute: async (input: Parameters<typeof delegate.execute>[0]) => {
+        // The streamed lane passes the variable in `env`; the polled lane in the shell text.
+        const secretVar = input.env?.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64
+          ?? (input.args ?? []).join("\n").match(/PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64='([^']+)'/)?.[1];
+        if (secretVar) secretLaunchEnvs.push(Buffer.from(secretVar, "base64").toString("utf8"));
+        return delegate.execute(input);
+      },
+    };
     const run = await runExecutor(
       {
         agent: "custom",
@@ -2192,13 +2204,17 @@ describe("shared ACPX engine runtime behavior", () => {
           transport: "sandbox",
           providerKey: "fake-plugin",
           remoteCwd,
-          runner: createLocalSandboxRunner(),
+          runner: recordingRunner,
         },
       },
     );
     const env = sessionEnvOf(run);
     expect(Object.keys(env).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
     expect(env.LARGE_CONTEXT).toHaveLength(110_000);
+    const delivered = secretLaunchEnvs.map((json) => JSON.parse(json) as Record<string, string>);
+    expect(delivered.length).toBeGreaterThan(0);
+    expect(delivered[0]!.PAPERCLIP_RUNTIME_TOOLS_TOKEN).toBe(token);
+    expect(delivered[0]!.PAPERCLIP_RUNTIME_TOOLS_AVAILABLE).toBe("connections_search,connection_request");
     expect(await filesContaining(root, token)).toEqual([]);
   });
 
