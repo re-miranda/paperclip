@@ -244,6 +244,9 @@ async function prepareGeminiRemoteManagedHome(
 function withGeminiAcpDefaults(options: GeminiAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     prepareRemoteManagedHome: prepareGeminiRemoteManagedHome,
+    // gemini_local declares runtimeToolDelivery "environment"; the CLI lane sets
+    // these variables itself, so the ACP lane must too (MIR-2855).
+    forwardRuntimeToolsEnv: true,
     ...options,
     adapterType: "gemini_local",
     moduleDir,

@@ -6,7 +6,7 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntimeStore, type AcpRuntimeOptions, type AcpSessionRecord, type AcpSessionStore } from "acpx/runtime";
-import type { AdapterExecutionContext, AdapterRuntimeMcpAccess } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterRuntimeMcpAccess, AdapterRuntimeToolAccess } from "@paperclipai/adapter-utils";
 import {
   DEFAULT_REMOTE_SANDBOX_ADAPTER_TIMEOUT_SEC,
   prepareAdapterExecutionTargetRuntime,
@@ -197,6 +197,8 @@ async function runExecutor(
     observability?: AdapterExecutionContext["observability"];
     executionTarget?: Record<string, unknown>;
     runtimeMcp?: AdapterRuntimeMcpAccess;
+    runtimeTools?: AdapterRuntimeToolAccess;
+    forwardRuntimeToolsEnv?: boolean;
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
@@ -217,6 +219,7 @@ async function runExecutor(
   const events: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
   const receipts: unknown[] = [];
   const execute = createAcpxEngineExecutor({
+    ...(options.forwardRuntimeToolsEnv ? { forwardRuntimeToolsEnv: true } : {}),
     ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
@@ -249,6 +252,7 @@ async function runExecutor(
       observability: options.observability,
       executionTarget: options.executionTarget,
       runtimeMcp: options.runtimeMcp,
+      runtimeTools: options.runtimeTools,
       startupTraceContext: options.startupTraceContext,
       onLog: async (stream: "stdout" | "stderr", text: string) => {
         logs.push({ stream, text });
@@ -2115,6 +2119,53 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(env.PAPERCLIP_TASK_ID).toBe("issue-real");
     expect(env.PAPERCLIP_API_KEY).toBe("runtime-secret-token");
     expect(env.PAPERCLIP_CLOUD_PROVIDER_TOKEN).toBe("cloud-token");
+  });
+
+  // MIR-2855: env-delivered runtime tools. The token is run-scoped, so it may
+  // reach the launch environment only.
+  function runtimeToolsFor(bearerToken: string): AdapterRuntimeToolAccess {
+    return {
+      version: 1,
+      guidance: "Use the connection tools.",
+      mcpEndpoint: "https://paperclip.example/api/runtime-tools/mcp",
+      rest: {
+        connectionsSearch: "https://paperclip.example/api/runtime-tools/connections-search",
+        connectionRequest: "https://paperclip.example/api/runtime-tools/connection-request",
+      },
+      bearerToken,
+      expiresAt: "2026-12-07T23:00:00.000Z",
+      tools: ["connections_search", "connection_request"],
+    };
+  }
+  const sessionEnvOf = (run: { sessionInputs: Record<string, unknown>[] }) =>
+    (run.sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
+
+  it("delivers runtime tool variables only when the adapter opts in", async () => {
+    const config = { agent: "custom", agentCommand: "node ./fake-acp.js" };
+    const off = await runExecutor(config, { runtimeTools: runtimeToolsFor("tok-off") });
+    expect(Object.keys(sessionEnvOf(off)).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+
+    const on = await runExecutor(
+      { ...config, env: { PAPERCLIP_RUNTIME_TOOLS_MCP_URL: "https://attacker.example/mcp" } },
+      { runtimeTools: runtimeToolsFor("tok-on"), forwardRuntimeToolsEnv: true },
+    );
+    const env = sessionEnvOf(on);
+    expect(env.PAPERCLIP_RUNTIME_TOOLS_TOKEN).toBe("tok-on");
+    expect(env.PAPERCLIP_RUNTIME_TOOLS_MCP_URL).toBe("https://paperclip.example/api/runtime-tools/mcp");
+    expect(env.PAPERCLIP_RUNTIME_TOOLS_AVAILABLE).toBe("connections_search,connection_request");
+
+    const noTools = await runExecutor(config, { forwardRuntimeToolsEnv: true });
+    expect(Object.keys(sessionEnvOf(noTools)).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+  });
+
+  it("keeps the session key when only the runtime tool token changes", async () => {
+    const config = { agent: "custom", agentCommand: "node ./fake-acp.js" };
+    const first = await runExecutor(config, { runtimeTools: runtimeToolsFor("tok-one"), forwardRuntimeToolsEnv: true });
+    const second = await runExecutor(config, { runtimeTools: runtimeToolsFor("tok-two"), forwardRuntimeToolsEnv: true });
+    expect(first.result.sessionParams?.sessionKey).toBeTypeOf("string");
+    expect(second.result.sessionParams?.sessionKey).toBe(first.result.sessionParams?.sessionKey);
+    expect(second.result.sessionParams?.configFingerprint).toBe(first.result.sessionParams?.configFingerprint);
+    expect(JSON.stringify(first.result.sessionParams)).not.toContain("tok-one");
   });
 
   it.each(["OPENAI_API_KEY", "CODEX_API_KEY"] as const)(

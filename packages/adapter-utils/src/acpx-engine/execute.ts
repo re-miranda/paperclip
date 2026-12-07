@@ -76,6 +76,7 @@ import {
   asString,
   buildInvocationEnvForLogs,
   buildPaperclipEnv,
+  buildRuntimeToolsEnv,
   ensurePathInEnv,
   ensurePaperclipSkillSymlink,
   isForbiddenConfigEnvKey,
@@ -461,6 +462,15 @@ export interface AcpxEngineExecutorOptions {
    * engine never reads it back; a test injects this hook to assert the report.
    */
   onSettlementDisposition?: (report: SettlementDispositionReport) => void;
+  /**
+   * Deliver `ctx.runtimeTools` to the agent process as `PAPERCLIP_RUNTIME_TOOLS_*`
+   * environment variables (the adapter's `runtimeToolDelivery: "environment"`
+   * contract). Off by default so other adapters on this engine are unchanged.
+   * The run token inside them is run-scoped: it reaches only the launch
+   * environment, never the session fingerprint, the saved record or the logs
+   * (MIR-2855).
+   */
+  forwardRuntimeToolsEnv?: boolean;
 }
 
 interface AcpxPreparedRuntime {
@@ -2041,7 +2051,14 @@ async function buildRuntime(input: {
   const hostSpawnCwd = sshWorkspaceInPlace ? stateDir : cwd;
 
   const envConfig = parseObject(config.env);
-  const env: Record<string, string> = { ...buildPaperclipEnv(agent, input.ctx.agentIdentity), PAPERCLIP_RUN_ID: runId };
+  const env: Record<string, string> = {
+    ...buildPaperclipEnv(agent, input.ctx.agentIdentity),
+    // Set before the config loop below so config cannot override these keys, and
+    // kept out of `resolvedAdapterEnv` so the per-run token never reaches the
+    // session fingerprint.
+    ...(input.deps.forwardRuntimeToolsEnv ? buildRuntimeToolsEnv(input.ctx.runtimeTools) : {}),
+    PAPERCLIP_RUN_ID: runId,
+  };
   const wakeTaskId =
     (typeof context.taskId === "string" && context.taskId.trim()) ||
     (typeof context.issueId === "string" && context.issueId.trim()) ||

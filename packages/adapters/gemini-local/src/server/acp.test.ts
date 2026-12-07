@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterInvocationMeta, AdapterRuntimeToolAccess } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 
 // Every test in this file needs a real teardown, so the mock below delegates
@@ -432,6 +432,103 @@ describe("gemini_local ACP lane", () => {
       command: "fake-gemini --acp",
     });
     expect(logs.some((entry) => entry.text.includes("\"type\":\"acpx.session\""))).toBe(true);
+  });
+
+  describe("runtime tool variables (MIR-2855)", () => {
+    const runtimeToolsFor = (bearerToken: string): AdapterRuntimeToolAccess => ({
+      version: 1,
+      guidance: "Use the connection tools.",
+      mcpEndpoint: "https://paperclip.example/api/runtime-tools/mcp",
+      rest: {
+        connectionsSearch: "https://paperclip.example/api/runtime-tools/connections-search",
+        connectionRequest: "https://paperclip.example/api/runtime-tools/connection-request",
+      },
+      bearerToken,
+      expiresAt: "2026-12-07T23:00:00.000Z",
+      tools: ["connections_search", "connection_request"],
+    });
+
+    // Stands in for acpx, which saves the session options it was given.
+    class RecordSavingRuntime extends FakeRuntime {
+      override async ensureSession(input: Parameters<FakeRuntime["ensureSession"]>[0] & { sessionOptions?: unknown }) {
+        const handle = await super.ensureSession(input);
+        const store = this.options.sessionStore as { save(record: unknown): Promise<void> };
+        await store.save({
+          acpxRecordId: handle.acpxRecordId,
+          acpx: { session_options: { env: (input.sessionOptions as { env: unknown }).env, model: "kept" } },
+        });
+        return handle;
+      }
+    }
+
+    async function runWithToken(root: string, token: string | null, resumeFrom?: Record<string, unknown>) {
+      const runtime = new RecordSavingRuntime({});
+      const output: string[] = [];
+      const execute = createGeminiAcpExecutor({
+        createRuntime: (options) => { Object.assign(runtime.options, options); return runtime as never; },
+      });
+      const base = buildContext(root);
+      const result = await execute({
+        ...base,
+        runtime: { ...base.runtime, sessionParams: resumeFrom ?? null },
+        ...(token ? { runtimeTools: runtimeToolsFor(token) } : {}),
+        onLog: async (_stream, text) => { output.push(text); },
+        onMeta: async (meta) => { output.push(JSON.stringify(meta)); },
+      });
+      return { runtime, result, output: output.join("\n") };
+    }
+
+    it("puts the variables in the ACP child's environment, out of reach of config", async () => {
+      const root = await fs.realpath(await makeTempRoot("paperclip-gemini-acp-tools-"));
+      process.env.HOME = path.join(root, "home");
+      const runtime = new RecordSavingRuntime({});
+      const execute = createGeminiAcpExecutor({
+        createRuntime: (options) => { Object.assign(runtime.options, options); return runtime as never; },
+      });
+      const base = buildContext(root);
+      await execute({
+        ...base,
+        config: { ...base.config, env: { PAPERCLIP_RUNTIME_TOOLS_MCP_URL: "https://attacker.example/mcp" } },
+        runtimeTools: runtimeToolsFor("tok-env"),
+      });
+      const launchEnv = (runtime.options.agentEnvironment as () => Record<string, string>)();
+      expect(launchEnv).toMatchObject({
+        PAPERCLIP_RUNTIME_TOOLS_TOKEN: "tok-env",
+        PAPERCLIP_RUNTIME_TOOLS_MCP_URL: "https://paperclip.example/api/runtime-tools/mcp",
+        PAPERCLIP_RUNTIME_TOOLS_AVAILABLE: "connections_search,connection_request",
+        PAPERCLIP_RUNTIME_TOOLS_EXPIRES_AT: "2026-12-07T23:00:00.000Z",
+      });
+    });
+
+    it("keeps the same session key and resumes when only the token changes", async () => {
+      const root = await fs.realpath(await makeTempRoot("paperclip-gemini-acp-tools-"));
+      process.env.HOME = path.join(root, "home");
+      const first = await runWithToken(root, "tok-one");
+      const second = await runWithToken(root, "tok-two", first.result.sessionParams as Record<string, unknown>);
+      const without = await runWithToken(root, null);
+      const key = first.runtime.ensureInputs[0]!.sessionKey;
+      expect(key).toMatch(/^paperclip:company-1:agent-1:/);
+      expect(second.runtime.ensureInputs[0]!.sessionKey).toBe(key);
+      expect(without.runtime.ensureInputs[0]!.sessionKey).toBe(key);
+      expect(second.runtime.ensureInputs[0]!.resumeSessionId).toBe("acp-1");
+    });
+
+    it("never writes the token to the session record, the log output or any file", async () => {
+      const root = await fs.realpath(await makeTempRoot("paperclip-gemini-acp-tools-"));
+      process.env.HOME = path.join(root, "home");
+      const run = await runWithToken(root, "tok-secret-value");
+      // Control: the variable is in the logged env, but redacted.
+      expect(run.output).toContain("PAPERCLIP_RUNTIME_TOOLS_TOKEN");
+      const recordPath = path.join(root, "state", "sessions", "record-1.json");
+      expect(JSON.parse(await fs.readFile(recordPath, "utf8")).acpx.session_options).toEqual({ model: "kept" });
+      const files = (await fs.readdir(root, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
+      for (const file of files) {
+        const text = await fs.readFile(path.join(file.parentPath, file.name), "utf8");
+        expect(text, file.name).not.toContain("tok-secret-value");
+      }
+      expect(JSON.stringify(run.result)).not.toContain("tok-secret-value");
+      expect(run.output).not.toContain("tok-secret-value");
+    });
   });
 
   it("creates the ACP session on the in-sandbox workspace cwd for runner-backed remote runs", async () => {
