@@ -1,6 +1,6 @@
 {
-  "sha": "0d19a4d936767a81e35ec1043c37c435a89bf1ad",
-  "label": "emptygit-1202",
+  "sha": "66479c090f1d5ebe0c3e84d55a99856d9a851199",
+  "label": "reviewcap-1202",
   "version": "2026.1202.0",
   "tests": [
     "packages/adapters/claude-local/src/server/parse.test.ts",
@@ -10,6 +10,11 @@
     "server/src/__tests__/activity-routes.test.ts",
     "server/src/services/native-runtime/runner-api.integration.test.ts",
     "server/src/__tests__/heartbeat-comment-wake-batching.test.ts",
-    "server/src/services/workspace-git-source-roots.test.ts"
+    "server/src/services/workspace-git-source-roots.test.ts",
+    "server/src/__tests__/issue-execution-policy.test.ts",
+    "server/src/services/issue-comment-wakeup.test.ts",
+    "server/src/services/recovery/uncarded-human-review-paths.test.ts",
+    "server/src/__tests__/issue-review-attention.test.ts",
+    "server/src/__tests__/review-attention-classification-equivalence.test.ts"
   ]
 }
