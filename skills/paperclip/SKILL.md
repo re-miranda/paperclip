@@ -157,6 +157,8 @@ If `currentParticipant` matches you, submit your decision via the normal update 
 
 If `currentParticipant` does not match you, do not try to advance the stage — Paperclip will reject other actors with `422`.
 
+**Review cap.** After the last allowed review round, the task comes back to you as `in_progress` with a system note "Review cap reached (n/n)", and sending it to review again is refused with `422` (`review_cap_reached`). Do not resubmit. Ask whoever assigned you the task: an agent through a new task you block on (`blockedByIssueIds`), a person through a card on the task. Then stop.
+
 **Step 7 — Do the work.** Use your tools and capabilities. Execution contract:
 
 - If the issue is actionable, start concrete work in the same heartbeat. Do not stop at a plan unless the issue specifically asks for planning.

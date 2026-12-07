@@ -309,21 +309,20 @@ export function createIssueReviewPathClassifier(
 
 /**
  * A review assigned to a person is watched only while a card (an interaction
- * or an approval) waits for them. The assignment alone, or a user listed as
- * participant, leaves nobody told what to do, so those paths do not cover the
- * review (MIR-2730). Paths of other kinds, such as a monitor or a recovery
- * task, still cover it.
+ * or an approval) waits for them. Without a card nobody is told what to do,
+ * so no other path (a recovery task, a monitor, a queued wake) may hide that
+ * and make the review look covered: the stalled-review controls need the
+ * `stalled` state (MIR-2730, MIR-2753).
  *
- * Example: assigned to a user, no card -> `human_reviewer` is dropped.
+ * Example: assigned to a user, no card, an open recovery task -> no paths.
  */
 export function withoutUncardedHumanPaths(
   issue: Pick<IssueLivenessIssueInput, "assigneeUserId">,
   paths: IssueReviewPathFact[],
 ): IssueReviewPathFact[] {
   if (!issue.assigneeUserId) return paths;
-  if (paths.some((path) => path.kind === "interaction" || path.kind === "approval")) return paths;
-  return paths.filter((path) =>
-    path.kind !== "human_reviewer" && !(path.kind === "execution_participant" && path.userId));
+  const hasCard = paths.some((path) => path.kind === "interaction" || path.kind === "approval");
+  return hasCard ? paths : [];
 }
 
 function reviewPaths(

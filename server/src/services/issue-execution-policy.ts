@@ -466,8 +466,9 @@ function assertReviewRoundAllowed(state: IssueExecutionState | null, policy: Iss
   const max = resolveMaxReviewRounds(policy);
   if (state?.status !== CHANGES_REQUESTED_STATUS || count < max) return;
   throw unprocessable(
-    `Review cap reached (${count}/${max}): a new review round is blocked. ` +
-      `Raise executionPolicy.maxReviewRounds above ${count} to allow another round, or have a human decide the review.`,
+    `Review cap reached (${count}/${max}) on this task. Do not resubmit. ` +
+      "Ask whoever assigned you this task: an agent through a new task you block on, a person through a card on this task. Then stop. " +
+      `(Another round starts only if executionPolicy.maxReviewRounds is raised above ${count}, or a human decides the review.)`,
     { code: "review_cap_reached", changesRequestedCount: count, maxReviewRounds: max },
   );
 }

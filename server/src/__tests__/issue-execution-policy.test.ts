@@ -2185,7 +2185,7 @@ describe("review round circuit breaker", () => {
 
     it.each(["done", "in_review"])("refuses a round-4 submission with status %s and names the cap and the counts", (status) => {
       expect(() => resubmit(cappedIssue(policy, 3), policy, status)).toThrow(
-        /Review cap reached \(3\/3\).*maxReviewRounds above 3/,
+        /Review cap reached \(3\/3\) on this task\. Do not resubmit\. Ask whoever assigned you this task: an agent through a new task you block on, a person through a card on this task\. Then stop\..*maxReviewRounds is raised above 3/,
       );
     });
 

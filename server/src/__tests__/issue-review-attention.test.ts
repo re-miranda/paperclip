@@ -249,6 +249,14 @@ describeEmbeddedPostgres("issue review attention", () => {
       assigneeUserId,
       executionState: { status: "pending", currentParticipant: { type: "user", userId: assigneeUserId } },
     });
+    const monitoredIssueId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-5M",
+      assigneeUserId,
+      monitorNextCheckAt: new Date(Date.now() + 60_000),
+      executionPolicy: { monitor: { maxAttempts: 3 } },
+    });
     const cardIssueId = await insertReview({ companyId, agentId, identifier: "RVA-5C", assigneeUserId });
     await db.insert(issueThreadInteractions).values({
       companyId,
@@ -268,6 +276,7 @@ describeEmbeddedPostgres("issue review attention", () => {
 
     expect(byId.get(bareIssueId)).toMatchObject({ state: "stalled", paths: [] });
     expect(byId.get(participantIssueId)).toMatchObject({ state: "stalled", paths: [] });
+    expect(byId.get(monitoredIssueId)).toMatchObject({ state: "stalled", paths: [] });
     expect(byId.get(cardIssueId)).toMatchObject({
       state: "covered",
       paths: expect.arrayContaining([expect.objectContaining({ kind: "interaction" })]),
