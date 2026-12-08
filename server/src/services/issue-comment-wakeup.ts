@@ -8,7 +8,10 @@ export function shouldWakeAssigneeForIssueComment(input: {
   };
   reopened: boolean;
   currentStatus: string | null | undefined;
+  /** A pending review whose cap is used up: waking its participant only repeats the verdict (MIR-2753). */
+  reviewCapBlocksWake?: boolean;
 }) {
+  if (input.reviewCapBlocksWake && !input.reopened) return false;
   const sourceRunId = input.commentCreatedByRunId;
   const commentIsFromCurrentIssueRun = Boolean(
     sourceRunId &&

@@ -125,14 +125,15 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       expect(attention.state, label).toBe(expected.kinds.length > 0 ? "covered" : "stalled");
       if (expected.stalledReason) expect(attention.reason, label).toContain(expected.stalledReason);
     }
-    // The fixture reaches every kind of path, a review that recovery tasks
-    // cover, and the three ways a review stalls.
+    // The fixture reaches every kind of path a review is covered by, a review
+    // that recovery tasks cover, and the four ways a review stalls. A person
+    // assigned without a card (variant 4) is one of the four.
     expect(new Set(fixture.expectedReviews.flatMap((review) => review.kinds))).toEqual(new Set([
-      "human_reviewer", "execution_participant", "monitor", "interaction", "approval", "queued_wake", "active_run",
+      "execution_participant", "monitor", "interaction", "approval", "queued_wake", "active_run",
       "recovery", "external_response",
     ]));
     expect(fixture.expectedReviews.filter((review) => review.variant < 4 && review.kinds.includes("recovery")).length).toBeGreaterThan(0);
-    expect(new Set(fixture.expectedReviews.map((review) => review.stalledReason)).size).toBe(4);
+    expect(new Set(fixture.expectedReviews.map((review) => review.stalledReason)).size).toBe(5);
 
     // The dashboard task list and the blocked inbox, whose task graph has the
     // blocked chains, the cycles and the terminal blockers.
