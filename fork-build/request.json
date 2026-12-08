@@ -1,6 +1,6 @@
 {
-  "sha": "66479c090f1d5ebe0c3e84d55a99856d9a851199",
-  "label": "reviewcap-1202",
+  "sha": "6d06f5d5722e93cbf76d063daea2354c41a9d166",
+  "label": "gemini-reviewcap-1202",
   "version": "2026.1202.0",
   "tests": [
     "packages/adapters/claude-local/src/server/parse.test.ts",
@@ -15,6 +15,9 @@
     "server/src/services/issue-comment-wakeup.test.ts",
     "server/src/services/recovery/uncarded-human-review-paths.test.ts",
     "server/src/__tests__/issue-review-attention.test.ts",
-    "server/src/__tests__/review-attention-classification-equivalence.test.ts"
+    "server/src/__tests__/review-attention-classification-equivalence.test.ts",
+    "packages/adapter-utils/src/acpx-engine/execute.test.ts",
+    "packages/adapter-utils/src/execution-target-sandbox.test.ts",
+    "packages/adapters/gemini-local/src/server/acp.test.ts"
   ]
 }
