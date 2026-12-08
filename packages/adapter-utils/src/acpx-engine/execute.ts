@@ -101,6 +101,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { createEphemeralSessionEnvironmentStore } from "./ephemeral-session-environment.js";
+import { planGeminiSessionOptions } from "./gemini-session-options.js";
 import {
   createAcpRuntime,
   createAgentRegistry,
@@ -2843,7 +2844,12 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
   ) {
     options.push({ key: "model", value: prepared.requestedModel });
   }
-  if (prepared.requestedThinkingEffort && prepared.acpxAgent !== "codex") {
+  // Gemini's effort is planned from the advertised options (MIR-2856).
+  if (
+    prepared.requestedThinkingEffort &&
+    prepared.acpxAgent !== "codex" &&
+    prepared.acpxAgent !== "gemini"
+  ) {
     options.push({
       key: "effort",
       value: prepared.requestedThinkingEffort,
@@ -2858,13 +2864,41 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
   return options;
 }
 
+/**
+ * Gemini sessions differ in what they advertise (agy: `thought_level`, a
+ * `model` list; Gemini CLI: neither), so effort and model follow the offered
+ * options. A model the session does not offer throws before any prompt.
+ */
+async function geminiSessionConfigOptions(input: {
+  runtime: AcpRuntime;
+  handle: AcpRuntimeHandle;
+  prepared: AcpxPreparedRuntime;
+  onLog: AdapterExecutionContext["onLog"];
+}): Promise<Array<{ key: string; value: string }>> {
+  const { prepared } = input;
+  if (prepared.acpxAgent !== "gemini") return [];
+  if (!prepared.requestedModel && !prepared.requestedThinkingEffort) return [];
+  const plan = planGeminiSessionOptions({
+    requestedModel: prepared.requestedModel,
+    requestedEffort: prepared.requestedThinkingEffort,
+    status: await readRuntimeStatus(input.runtime, input.handle),
+  });
+  for (const warning of plan.warnings) {
+    await input.onLog("stderr", `[paperclip] ${warning}\n`);
+  }
+  return plan.options;
+}
+
 async function applySessionConfigOptions(input: {
   runtime: AcpRuntime;
   handle: AcpRuntimeHandle;
   prepared: AcpxPreparedRuntime;
   onLog: AdapterExecutionContext["onLog"];
 }) {
-  const options = sessionConfigOptions(input.prepared);
+  const options = [
+    ...(await geminiSessionConfigOptions(input)),
+    ...sessionConfigOptions(input.prepared),
+  ];
   if (options.length === 0) return;
   if (!input.runtime.setConfigOption) {
     const message =

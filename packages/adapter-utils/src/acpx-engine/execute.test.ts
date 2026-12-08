@@ -155,8 +155,12 @@ function buildRuntime(
   onSetConfigOption?: (input: { key: string; value: string }) => void,
   onEnsureSession?: (input: Record<string, unknown>) => void,
   onStartTurn?: (input: Record<string, unknown>) => void,
+  advertisedConfigOptions?: unknown[],
 ) {
   return {
+    ...(advertisedConfigOptions
+      ? { getStatus: async () => ({ details: { configOptions: advertisedConfigOptions } }) }
+      : {}),
     ensureSession: async (input: Record<string, unknown>) => {
       onEnsureSession?.(input);
       return ({
@@ -199,6 +203,7 @@ async function runExecutor(
     runtimeMcp?: AdapterRuntimeMcpAccess;
     runtimeTools?: AdapterRuntimeToolAccess;
     forwardRuntimeToolsEnv?: boolean;
+    advertisedConfigOptions?: unknown[];
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
@@ -233,6 +238,7 @@ async function runExecutor(
           turnInputs.push(input);
           options.onStartTurn?.();
         },
+        options.advertisedConfigOptions,
       ) as never;
     },
   });
@@ -803,6 +809,84 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(gemini.configOptions).toEqual([
       { key: "effort", value: "high" },
     ]);
+  });
+
+  describe("Gemini ACP session options follow what the session offers (MIR-2856)", () => {
+    const select = (id: string, values: string[]) => ({
+      id,
+      type: "select",
+      options: values.map((value) => ({ value, name: value })),
+    });
+    const agyOptions = [
+      select("mode", ["default"]),
+      select("model", ["gemini-4-neon", "gemini-3-pro"]),
+      select("thought_level", ["low", "medium", "high", "xhigh"]),
+    ];
+    const run = (config: Record<string, unknown>, advertisedConfigOptions?: unknown[]) =>
+      runExecutor({ agent: "gemini", ...config }, { advertisedConfigOptions });
+
+    it("sets effort when the session offers effort", async () => {
+      const { configOptions } = await run({ thinkingEffort: "high" }, [select("effort", ["high"])]);
+      expect(configOptions).toEqual([{ key: "effort", value: "high" }]);
+    });
+
+    it("sets thought_level to a listed value", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "xhigh" }, [select("thought_level", ["low", "xhigh"])]);
+      expect(configOptions).toEqual([{ key: "thought_level", value: "xhigh" }]);
+      expect(logs.filter((row) => row.text.includes("thinking effort"))).toEqual([]);
+    });
+
+    it("warns and skips an unlisted thought_level value without failing the run", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "max" }, [select("thought_level", ["low", "high"])]);
+      expect(configOptions).toEqual([]);
+      expect(logs).toContainEqual({
+        stream: "stderr",
+        text: '[paperclip] Gemini ACP: thinking effort "max" not applied; thought_level offers: low, high.\n',
+      });
+    });
+
+    it("warns and skips effort when the session offers neither effort nor thought_level", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "high" }, [select("mode", ["default"])]);
+      expect(configOptions).toEqual([]);
+      expect(logs).toContainEqual({
+        stream: "stderr",
+        text: '[paperclip] Gemini ACP: thinking effort "high" not applied; offered config options: mode.\n',
+      });
+    });
+
+    it("applies the MIR-2833 case: medium with options mode, model, thought_level", async () => {
+      const { configOptions } = await run({ thinkingEffort: "medium" }, agyOptions);
+      expect(configOptions).toEqual([{ key: "thought_level", value: "medium" }]);
+    });
+
+    it("sets a model the session lists", async () => {
+      const { configOptions } = await run({ model: "gemini-4-neon" }, agyOptions);
+      expect(configOptions).toEqual([{ key: "model", value: "gemini-4-neon" }]);
+    });
+
+    it("fails before any prompt when the model is not listed, naming the model and offered ids", async () => {
+      const turns: unknown[] = [];
+      const { logs, result } = await runExecutor(
+        { agent: "gemini", model: "gemini-9" },
+        { advertisedConfigOptions: agyOptions, expectedExitCode: 1, onStartTurn: () => turns.push(1) },
+      );
+      expect(result.errorMessage).toContain('"gemini-9"');
+      expect(result.errorMessage).toContain("gemini-4-neon, gemini-3-pro");
+      expect(turns).toEqual([]);
+      expect(logs.length).toBeGreaterThan(0);
+    });
+
+    it("keeps the GEMINI_MODEL route when the session offers no model option", async () => {
+      const { configOptions, meta } = await run({ model: "gemini-2.5-pro" }, [select("mode", ["default"])]);
+      expect(configOptions).toEqual([]);
+      expect((meta[0]?.env as Record<string, string>).GEMINI_MODEL).toBe("gemini-2.5-pro");
+    });
+
+    it("sets nothing for Auto (no model, no effort)", async () => {
+      const { configOptions, meta } = await run({}, agyOptions);
+      expect(configOptions).toEqual([]);
+      expect((meta[0]?.env as Record<string, string>).GEMINI_MODEL).toBeUndefined();
+    });
   });
 
   it("bounds Codex shell inheritance even without model overrides or an agent identity", async () => {
