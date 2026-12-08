@@ -6,7 +6,7 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRuntimeStore, type AcpRuntimeOptions, type AcpSessionRecord, type AcpSessionStore } from "acpx/runtime";
-import type { AdapterExecutionContext, AdapterRuntimeMcpAccess } from "@paperclipai/adapter-utils";
+import type { AdapterExecutionContext, AdapterRuntimeMcpAccess, AdapterRuntimeToolAccess } from "@paperclipai/adapter-utils";
 import {
   DEFAULT_REMOTE_SANDBOX_ADAPTER_TIMEOUT_SEC,
   prepareAdapterExecutionTargetRuntime,
@@ -155,8 +155,12 @@ function buildRuntime(
   onSetConfigOption?: (input: { key: string; value: string }) => void,
   onEnsureSession?: (input: Record<string, unknown>) => void,
   onStartTurn?: (input: Record<string, unknown>) => void,
+  advertisedConfigOptions?: unknown[],
 ) {
   return {
+    ...(advertisedConfigOptions
+      ? { getStatus: async () => ({ details: { configOptions: advertisedConfigOptions } }) }
+      : {}),
     ensureSession: async (input: Record<string, unknown>) => {
       onEnsureSession?.(input);
       return ({
@@ -197,6 +201,10 @@ async function runExecutor(
     observability?: AdapterExecutionContext["observability"];
     executionTarget?: Record<string, unknown>;
     runtimeMcp?: AdapterRuntimeMcpAccess;
+    runtimeTools?: AdapterRuntimeToolAccess;
+    forwardRuntimeToolsEnv?: boolean;
+    advertisedConfigOptions?: unknown[];
+    rejectConfigKeys?: string[];
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
@@ -217,6 +225,7 @@ async function runExecutor(
   const events: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
   const receipts: unknown[] = [];
   const execute = createAcpxEngineExecutor({
+    ...(options.forwardRuntimeToolsEnv ? { forwardRuntimeToolsEnv: true } : {}),
     ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
@@ -224,12 +233,16 @@ async function runExecutor(
     createRuntime: (runtimeInput) => {
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
-        ({ key, value }) => configOptions.push({ key, value }),
+        ({ key, value }) => {
+          if (options.rejectConfigKeys?.includes(key)) throw new Error(`rejected ${key}=${value}`);
+          configOptions.push({ key, value });
+        },
         (input) => sessionInputs.push(input),
         (input) => {
           turnInputs.push(input);
           options.onStartTurn?.();
         },
+        options.advertisedConfigOptions,
       ) as never;
     },
   });
@@ -249,6 +262,7 @@ async function runExecutor(
       observability: options.observability,
       executionTarget: options.executionTarget,
       runtimeMcp: options.runtimeMcp,
+      runtimeTools: options.runtimeTools,
       startupTraceContext: options.startupTraceContext,
       onLog: async (stream: "stdout" | "stderr", text: string) => {
         logs.push({ stream, text });
@@ -799,6 +813,102 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(gemini.configOptions).toEqual([
       { key: "effort", value: "high" },
     ]);
+  });
+
+  describe("Gemini ACP session options follow what the session offers (MIR-2856)", () => {
+    const select = (id: string, values: string[]) => ({
+      id,
+      type: "select",
+      options: values.map((value) => ({ value, name: value })),
+    });
+    const agyOptions = [
+      select("mode", ["default"]),
+      select("model", ["gemini-4-neon", "gemini-3-pro"]),
+      select("thought_level", ["low", "medium", "high", "xhigh"]),
+    ];
+    const run = (config: Record<string, unknown>, advertisedConfigOptions?: unknown[]) =>
+      runExecutor({ agent: "gemini", ...config }, { advertisedConfigOptions });
+
+    it("sets effort when the session offers effort", async () => {
+      const { configOptions } = await run({ thinkingEffort: "high" }, [select("effort", ["high"])]);
+      expect(configOptions).toEqual([{ key: "effort", value: "high" }]);
+    });
+
+    it("sets thought_level to a listed value", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "xhigh" }, [select("thought_level", ["low", "xhigh"])]);
+      expect(configOptions).toEqual([{ key: "thought_level", value: "xhigh" }]);
+      expect(logs.filter((row) => row.text.includes("thinking effort"))).toEqual([]);
+    });
+
+    it("warns and skips an unlisted thought_level value without failing the run", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "max" }, [select("thought_level", ["low", "high"])]);
+      expect(configOptions).toEqual([]);
+      expect(logs).toContainEqual({
+        stream: "stderr",
+        text: '[paperclip] Gemini ACP: thinking effort "max" not applied; thought_level offers: low, high.\n',
+      });
+    });
+
+    it("warns and skips an unlisted value of an offered effort option", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "max" }, [select("effort", ["low", "medium", "high"])]);
+      expect(configOptions).toEqual([]);
+      expect(logs).toContainEqual({
+        stream: "stderr",
+        text: '[paperclip] Gemini ACP: thinking effort "max" not applied; effort offers: low, medium, high.\n',
+      });
+    });
+
+    it("continues when the server rejects effort, including when no status is reported", async () => {
+      const { logs, result } = await runExecutor(
+        { agent: "gemini", thinkingEffort: "high" },
+        { rejectConfigKeys: ["effort"] },
+      );
+      expect(result.exitCode).toBe(0);
+      expect(logs.some((row) => row.stream === "stderr" && row.text.includes("effort=high rejected, continuing"))).toBe(true);
+    });
+
+    it("warns and skips effort when the session offers neither effort nor thought_level", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "high" }, [select("mode", ["default"])]);
+      expect(configOptions).toEqual([]);
+      expect(logs).toContainEqual({
+        stream: "stderr",
+        text: '[paperclip] Gemini ACP: thinking effort "high" not applied; offered config options: mode.\n',
+      });
+    });
+
+    it("applies the MIR-2833 case: medium with options mode, model, thought_level", async () => {
+      const { configOptions } = await run({ thinkingEffort: "medium" }, agyOptions);
+      expect(configOptions).toEqual([{ key: "thought_level", value: "medium" }]);
+    });
+
+    it("sets a model the session lists", async () => {
+      const { configOptions } = await run({ model: "gemini-4-neon" }, agyOptions);
+      expect(configOptions).toEqual([{ key: "model", value: "gemini-4-neon" }]);
+    });
+
+    it("fails before any prompt when the model is not listed, naming the model and offered ids", async () => {
+      const turns: unknown[] = [];
+      const { logs, result } = await runExecutor(
+        { agent: "gemini", model: "gemini-9" },
+        { advertisedConfigOptions: agyOptions, expectedExitCode: 1, onStartTurn: () => turns.push(1) },
+      );
+      expect(result.errorMessage).toContain('"gemini-9"');
+      expect(result.errorMessage).toContain("gemini-4-neon, gemini-3-pro");
+      expect(turns).toEqual([]);
+      expect(logs.length).toBeGreaterThan(0);
+    });
+
+    it("keeps the GEMINI_MODEL route when the session offers no model option", async () => {
+      const { configOptions, meta } = await run({ model: "gemini-2.5-pro" }, [select("mode", ["default"])]);
+      expect(configOptions).toEqual([]);
+      expect((meta[0]?.env as Record<string, string>).GEMINI_MODEL).toBe("gemini-2.5-pro");
+    });
+
+    it("sets nothing for Auto (no model, no effort)", async () => {
+      const { configOptions, meta } = await run({}, agyOptions);
+      expect(configOptions).toEqual([]);
+      expect((meta[0]?.env as Record<string, string>).GEMINI_MODEL).toBeUndefined();
+    });
   });
 
   it("bounds Codex shell inheritance even without model overrides or an agent identity", async () => {
@@ -2115,6 +2225,113 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(env.PAPERCLIP_TASK_ID).toBe("issue-real");
     expect(env.PAPERCLIP_API_KEY).toBe("runtime-secret-token");
     expect(env.PAPERCLIP_CLOUD_PROVIDER_TOKEN).toBe("cloud-token");
+  });
+
+  // MIR-2855: env-delivered runtime tools. The token is run-scoped, so it may
+  // reach the launch environment only.
+  function runtimeToolsFor(bearerToken: string): AdapterRuntimeToolAccess {
+    return {
+      version: 1,
+      guidance: "Use the connection tools.",
+      mcpEndpoint: "https://paperclip.example/api/runtime-tools/mcp",
+      rest: {
+        connectionsSearch: "https://paperclip.example/api/runtime-tools/connections-search",
+        connectionRequest: "https://paperclip.example/api/runtime-tools/connection-request",
+      },
+      bearerToken,
+      expiresAt: "2026-12-07T23:00:00.000Z",
+      tools: ["connections_search", "connection_request"],
+    };
+  }
+  async function filesContaining(dir: string, needle: string): Promise<string[]> {
+    const entries = (await fs.readdir(dir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
+    const hits: string[] = [];
+    for (const entry of entries) {
+      const file = path.join(entry.parentPath, entry.name);
+      if ((await fs.readFile(file, "utf8")).includes(needle)) hits.push(file);
+    }
+    return hits;
+  }
+  const sessionEnvOf = (run: { sessionInputs: Record<string, unknown>[] }) =>
+    (run.sessionInputs[0]!.sessionOptions as { env: Record<string, string> }).env;
+
+  it("delivers runtime tool variables only when the adapter opts in", async () => {
+    const config = { agent: "custom", agentCommand: "node ./fake-acp.js" };
+    const off = await runExecutor(config, { runtimeTools: runtimeToolsFor("tok-off") });
+    expect(Object.keys(sessionEnvOf(off)).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+
+    const on = await runExecutor(
+      { ...config, env: { PAPERCLIP_RUNTIME_TOOLS_MCP_URL: "https://attacker.example/mcp" } },
+      { runtimeTools: runtimeToolsFor("tok-on"), forwardRuntimeToolsEnv: true },
+    );
+    const env = sessionEnvOf(on);
+    expect(env.PAPERCLIP_RUNTIME_TOOLS_TOKEN).toBe("tok-on");
+    expect(env.PAPERCLIP_RUNTIME_TOOLS_MCP_URL).toBe("https://paperclip.example/api/runtime-tools/mcp");
+    expect(env.PAPERCLIP_RUNTIME_TOOLS_AVAILABLE).toBe("connections_search,connection_request");
+
+    const noTools = await runExecutor(config, { forwardRuntimeToolsEnv: true });
+    expect(Object.keys(sessionEnvOf(noTools)).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+  });
+
+  // The remote process-session launcher writes a large launch env to a file, so
+  // the run token must not be in that env. It reaches the launcher as a separate
+  // small launch variable instead (MIR-2855, reviewer P1 on both rounds).
+  it("hands the runtime tool token to a remote process-session launch as a launch variable, never a file", async () => {
+    const root = await makeTempRoot();
+    const remoteCwd = path.join(root, "remote-workspace");
+    await fs.mkdir(remoteCwd, { recursive: true });
+    // Built at run time: the launch stages the working tree, which includes this
+    // file, so a literal token here would be found by the scan below.
+    const token = ["tok", "remote", "secret"].join("-");
+    const delegate = createLocalSandboxRunner();
+    const secretLaunchEnvs: string[] = [];
+    const recordingRunner = {
+      execute: async (input: Parameters<typeof delegate.execute>[0]) => {
+        // The streamed lane passes the variable in `env`; the polled lane in the shell text.
+        const secretVar = input.env?.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64
+          ?? (input.args ?? []).join("\n").match(/PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64='([^']+)'/)?.[1];
+        if (secretVar) secretLaunchEnvs.push(Buffer.from(secretVar, "base64").toString("utf8"));
+        return delegate.execute(input);
+      },
+    };
+    const run = await runExecutor(
+      {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir: path.join(root, "state"),
+        env: { LARGE_CONTEXT: "x".repeat(110_000) },
+      },
+      {
+        authToken: "real-run-jwt",
+        runtimeTools: runtimeToolsFor(token),
+        forwardRuntimeToolsEnv: true,
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: recordingRunner,
+        },
+      },
+    );
+    const env = sessionEnvOf(run);
+    expect(Object.keys(env).filter((key) => key.startsWith("PAPERCLIP_RUNTIME_TOOLS_"))).toEqual([]);
+    expect(env.LARGE_CONTEXT).toHaveLength(110_000);
+    const delivered = secretLaunchEnvs.map((json) => JSON.parse(json) as Record<string, string>);
+    expect(delivered.length).toBeGreaterThan(0);
+    expect(delivered[0]!.PAPERCLIP_RUNTIME_TOOLS_TOKEN).toBe(token);
+    expect(delivered[0]!.PAPERCLIP_RUNTIME_TOOLS_AVAILABLE).toBe("connections_search,connection_request");
+    expect(await filesContaining(root, token)).toEqual([]);
+  });
+
+  it("keeps the session key when only the runtime tool token changes", async () => {
+    const config = { agent: "custom", agentCommand: "node ./fake-acp.js" };
+    const first = await runExecutor(config, { runtimeTools: runtimeToolsFor("tok-one"), forwardRuntimeToolsEnv: true });
+    const second = await runExecutor(config, { runtimeTools: runtimeToolsFor("tok-two"), forwardRuntimeToolsEnv: true });
+    expect(first.result.sessionParams?.sessionKey).toBeTypeOf("string");
+    expect(second.result.sessionParams?.sessionKey).toBe(first.result.sessionParams?.sessionKey);
+    expect(second.result.sessionParams?.configFingerprint).toBe(first.result.sessionParams?.configFingerprint);
+    expect(JSON.stringify(first.result.sessionParams)).not.toContain("tok-one");
   });
 
   it.each(["OPENAI_API_KEY", "CODEX_API_KEY"] as const)(

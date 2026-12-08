@@ -2078,6 +2078,25 @@ const AGENT_SESSION_SEND_INPUT_SPAN = "sandbox.agentSession.sendInput";
  * file found (`1 + 2n` execs). */
 const AGENT_SESSION_POLL_OUTPUT_SPAN = "sandbox.agentSession.pollOutput";
 
+const SECRET_LAUNCH_ENV_MAX_BASE64_LENGTH = 64 * 1024;
+
+/**
+ * Encode run-scoped secret variables for the one small launch variable that
+ * carries them. Returns null when there are none. Throws, naming the size, when
+ * they would not fit, because they must never fall back to a staged file.
+ * Example: `encodeSecretLaunchEnv({ TOKEN: "t" })` returns a base64 string.
+ */
+function encodeSecretLaunchEnv(secretEnv: Record<string, string> | undefined): string | null {
+  if (!secretEnv || Object.keys(secretEnv).length === 0) return null;
+  const encoded = Buffer.from(JSON.stringify(sanitizeRemoteExecutionEnv(secretEnv, {})), "utf8").toString("base64");
+  if (encoded.length > SECRET_LAUNCH_ENV_MAX_BASE64_LENGTH) {
+    throw new Error(
+      `Secret launch environment is ${encoded.length} base64 characters; expected at most ${SECRET_LAUNCH_ENV_MAX_BASE64_LENGTH} (keys: ${Object.keys(secretEnv).join(", ")}).`,
+    );
+  }
+  return encoded;
+}
+
 export async function startAdapterExecutionTargetProcessSessionBridge(input: {
   runId: string;
   target: AdapterExecutionTarget | null | undefined;
@@ -2111,6 +2130,9 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
   // long-lived session command and reads its stdout frames from the stream, and
   // it does not start the 100 ms poll. Default OFF: the bridge keeps the poll.
   streamOutputViaSession?: boolean;
+  // Run-scoped secret variables for the agent child. Unlike `env`, they are
+  // never staged in the command.b64 file, whatever the size of `env`.
+  secretEnv?: Record<string, string>;
 }): Promise<AdapterExecutionTargetProcessSessionBridgeHandle | null> {
   if (!input.target || input.target.kind !== "remote") {
     return null;
@@ -2187,10 +2209,15 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
     // is not reclassified as ambient merely because it equals the host value.
     env: sanitizeRemoteExecutionEnv(launchEnv, {}),
   }), "utf8").toString("base64");
+  // Run-scoped secrets (the connection-tool token) ride a second, small launch
+  // variable and are never written to a file, even when the payload above is
+  // large enough to be staged as command.b64 (MIR-2855).
+  const secretEnvPayload = encodeSecretLaunchEnv(input.secretEnv);
   // Base64 plus JSON escaping can push an otherwise valid child environment
   // past Linux's per-argument/per-variable exec limit. Keep small launches on
   // the existing path; upload larger envelopes in bounded chunks instead.
   const commandEnv: Record<string, string> = {};
+  if (secretEnvPayload) commandEnv.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64 = secretEnvPayload;
   if (commandPayload.length <= 64 * 1024) {
     commandEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64 = commandPayload;
   } else {
@@ -3253,7 +3280,12 @@ void pollStdin().catch((error) => void writeEvent({ type: "error", message: erro
 // before creating the child; no launch payload file belongs to the agent.
 const PROCESS_SESSION_READ_COMMAND = `
 let config;
+// Run-scoped secrets arrive only through this launch environment variable,
+// never through the payload file (MIR-2855).
+let secretEnv = {};
 try {
+  const secretPayload = process.env.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64;
+  if (secretPayload) secretEnv = JSON.parse(Buffer.from(secretPayload, "base64").toString("utf8"));
   let commandPayload = process.env.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
   if (!commandPayload) {
     const payloadPath = path.posix.join(sessionDir, "command.b64");
@@ -3331,9 +3363,10 @@ ${PROCESS_SESSION_READ_COMMAND}
 // Hardening (I3, not containment): the wrapper's own launch env carries the
 // session dir and the command payload. Scrub both keys before they reach the
 // spawned child, so the child never inherits a path to its own control files.
-const childEnv = { ...process.env, ...(config.env || {}) };
+const childEnv = { ...process.env, ...(config.env || {}), ...secretEnv };
 delete childEnv.PAPERCLIP_PROCESS_SESSION_DIR;
 delete childEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
+delete childEnv.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64;
 
 // I1: exactly one child process per emitted wrapper. Do not add a second
 // tracked child handle.
@@ -3422,9 +3455,10 @@ ${PROCESS_SESSION_READ_COMMAND}
 // Hardening (I3, not containment): the wrapper's own launch env carries the
 // session dir and the command payload. Scrub both keys before they reach the
 // spawned child, so the child never inherits a path to its own control files.
-const childEnv = { ...process.env, ...(config.env || {}) };
+const childEnv = { ...process.env, ...(config.env || {}), ...secretEnv };
 delete childEnv.PAPERCLIP_PROCESS_SESSION_DIR;
 delete childEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
+delete childEnv.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64;
 
 // I1: exactly one child process per emitted wrapper. Do not add a second
 // tracked child handle.

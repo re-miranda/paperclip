@@ -76,6 +76,7 @@ import {
   asString,
   buildInvocationEnvForLogs,
   buildPaperclipEnv,
+  buildRuntimeToolsEnv,
   ensurePathInEnv,
   ensurePaperclipSkillSymlink,
   isForbiddenConfigEnvKey,
@@ -100,6 +101,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { createEphemeralSessionEnvironmentStore } from "./ephemeral-session-environment.js";
+import { planGeminiSessionOptions, type GeminiSessionOption } from "./gemini-session-options.js";
 import {
   createAcpRuntime,
   createAgentRegistry,
@@ -461,6 +463,27 @@ export interface AcpxEngineExecutorOptions {
    * engine never reads it back; a test injects this hook to assert the report.
    */
   onSettlementDisposition?: (report: SettlementDispositionReport) => void;
+  /**
+   * Deliver `ctx.runtimeTools` to the agent process as `PAPERCLIP_RUNTIME_TOOLS_*`
+   * environment variables (the adapter's `runtimeToolDelivery: "environment"`
+   * contract). Off by default so other adapters on this engine are unchanged.
+   * The run token inside them is run-scoped: it reaches only the launch
+   * environment, never the session fingerprint, the saved record or the logs
+   * (MIR-2855).
+   */
+  forwardRuntimeToolsEnv?: boolean;
+}
+
+/**
+ * Remove the `PAPERCLIP_RUNTIME_TOOLS_*` variables that `buildRuntimeToolsEnv`
+ * produced for these tools from a launch env, leaving every other key alone.
+ * Example: `withholdRuntimeToolsEnv(env, tools)` drops the token from `env`.
+ */
+function withholdRuntimeToolsEnv(
+  env: Record<string, string>,
+  runtimeTools: AdapterExecutionContext["runtimeTools"],
+): void {
+  for (const key of Object.keys(buildRuntimeToolsEnv(runtimeTools))) delete env[key];
 }
 
 interface AcpxPreparedRuntime {
@@ -2041,7 +2064,14 @@ async function buildRuntime(input: {
   const hostSpawnCwd = sshWorkspaceInPlace ? stateDir : cwd;
 
   const envConfig = parseObject(config.env);
-  const env: Record<string, string> = { ...buildPaperclipEnv(agent, input.ctx.agentIdentity), PAPERCLIP_RUN_ID: runId };
+  const env: Record<string, string> = {
+    ...buildPaperclipEnv(agent, input.ctx.agentIdentity),
+    // Set before the config loop below so config cannot override these keys, and
+    // kept out of `resolvedAdapterEnv` so the per-run token never reaches the
+    // session fingerprint.
+    ...(input.deps.forwardRuntimeToolsEnv ? buildRuntimeToolsEnv(input.ctx.runtimeTools) : {}),
+    PAPERCLIP_RUN_ID: runId,
+  };
   const wakeTaskId =
     (typeof context.taskId === "string" && context.taskId.trim()) ||
     (typeof context.issueId === "string" && context.issueId.trim()) ||
@@ -2254,6 +2284,11 @@ async function buildRuntime(input: {
     executionTarget?.kind === "remote" &&
     (executionTarget.transport === "sandbox" ? Boolean(executionTarget.runner) : executionTarget.spec.useHostAuth === false && Boolean(config.managedAiConnection)) &&
     Boolean(agentCommandShell);
+  // The remote process-session launcher can write the whole launch env to a
+  // file under the session directory (a large envelope goes to command.b64), and
+  // the run token must never reach a file. Keep it out of this env and hand it to
+  // the launcher as `secretEnv`, which travels only as a launch variable (MIR-2855).
+  if (useRemoteProcessSession) withholdRuntimeToolsEnv(env, input.ctx.runtimeTools);
   if (acpxAgent === "gemini" && agentCommandShell) {
     const normalized = await normalizeGeminiAcpCommandShell(
       agentCommandShell,
@@ -2559,6 +2594,7 @@ async function buildRuntime(input: {
           getRuntimeParentContext: input.getRuntimeParentContext,
           runtimeSpan: input.runtimeSpan,
           streamOutputViaSession: streamAgentSessionOutput,
+          secretEnv: input.deps.forwardRuntimeToolsEnv ? buildRuntimeToolsEnv(input.ctx.runtimeTools) : undefined,
         }),
       measureBridgeStep: (step, run) =>
         measureStartupStep(input.ctx, nowMs, step, run, concurrentBridgeStepMetrics),
@@ -2808,7 +2844,12 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
   ) {
     options.push({ key: "model", value: prepared.requestedModel });
   }
-  if (prepared.requestedThinkingEffort && prepared.acpxAgent !== "codex") {
+  // Gemini's effort is planned from the advertised options (MIR-2856).
+  if (
+    prepared.requestedThinkingEffort &&
+    prepared.acpxAgent !== "codex" &&
+    prepared.acpxAgent !== "gemini"
+  ) {
     options.push({
       key: "effort",
       value: prepared.requestedThinkingEffort,
@@ -2823,13 +2864,41 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
   return options;
 }
 
+/**
+ * Gemini sessions differ in what they advertise (agy: `thought_level`, a
+ * `model` list; Gemini CLI: neither), so effort and model follow the offered
+ * options. A model the session does not offer throws before any prompt.
+ */
+async function geminiSessionConfigOptions(input: {
+  runtime: AcpRuntime;
+  handle: AcpRuntimeHandle;
+  prepared: AcpxPreparedRuntime;
+  onLog: AdapterExecutionContext["onLog"];
+}): Promise<GeminiSessionOption[]> {
+  const { prepared } = input;
+  if (prepared.acpxAgent !== "gemini") return [];
+  if (!prepared.requestedModel && !prepared.requestedThinkingEffort) return [];
+  const plan = planGeminiSessionOptions({
+    requestedModel: prepared.requestedModel,
+    requestedEffort: prepared.requestedThinkingEffort,
+    status: await readRuntimeStatus(input.runtime, input.handle),
+  });
+  for (const warning of plan.warnings) {
+    await input.onLog("stderr", `[paperclip] ${warning}\n`);
+  }
+  return plan.options;
+}
+
 async function applySessionConfigOptions(input: {
   runtime: AcpRuntime;
   handle: AcpRuntimeHandle;
   prepared: AcpxPreparedRuntime;
   onLog: AdapterExecutionContext["onLog"];
 }) {
-  const options = sessionConfigOptions(input.prepared);
+  const options = [
+    ...(await geminiSessionConfigOptions(input)),
+    ...sessionConfigOptions(input.prepared),
+  ];
   if (options.length === 0) return;
   if (!input.runtime.setConfigOption) {
     const message =
@@ -2838,15 +2907,27 @@ async function applySessionConfigOptions(input: {
     throw new Error(message);
   }
   for (const option of options) {
-    await input.runtime.setConfigOption({
-      handle: input.handle,
-      key: option.key,
-      value: option.value,
-    });
+    if (!(await trySetConfigOption(input, option))) continue;
     await input.onLog(
       "stdout",
       `[paperclip] Applied ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
     );
+  }
+}
+
+/** Sets one option; a rejected optional option (effort) warns instead of throwing. */
+async function trySetConfigOption(
+  input: { runtime: AcpRuntime; handle: AcpRuntimeHandle; onLog: AdapterExecutionContext["onLog"] },
+  option: { key: string; value: string; optional?: boolean },
+): Promise<boolean> {
+  try {
+    await input.runtime.setConfigOption!({ handle: input.handle, key: option.key, value: option.value });
+    return true;
+  } catch (error) {
+    if (!option.optional) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    await input.onLog("stderr", `[paperclip] Config ${option.key}=${option.value} rejected, continuing: ${reason}\n`);
+    return false;
   }
 }
 
