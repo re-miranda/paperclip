@@ -155,9 +155,7 @@ If `currentParticipant` matches you, submit your decision via the normal update 
 - Approve: `PATCH /api/issues/{issueId}` with `{ "status": "done", "comment": "Approved: …" }`. If more stages remain, Paperclip keeps the issue in `in_review` and reassigns it to the next participant automatically.
 - Request changes: `PATCH` with `{ "status": "in_progress", "comment": "Changes requested: …" }`. Paperclip converts this into a changes-requested decision and reassigns to `returnAssignee`.
 
-If `currentParticipant` does not match you, do not try to advance the stage — Paperclip will reject other actors with `422`.
-
-**Review cap.** After the last allowed review round, the task comes back to you as `in_progress` with a system note "Review cap reached (n/n)", and sending it to review again is refused with `422` (`review_cap_reached`). Do not resubmit. Ask whoever assigned you the task: an agent through a new task you block on (`blockedByIssueIds`), a person through a card on the task. Then stop.
+If `currentParticipant` does not match you, do not try to advance the stage — Paperclip will reject other actors with `422`. **Review cap.** After the last allowed review round, the task comes back to you as `in_progress` with a system note "Review cap reached (n/n)", and sending it to review again is refused with `422` (`review_cap_reached`). Do not resubmit. Ask whoever assigned you the task: an agent through a new task you block on (`blockedByIssueIds`), a person through a card on the task. Then stop.
 
 **Step 7 — Do the work.** Use your tools and capabilities. Execution contract:
 
