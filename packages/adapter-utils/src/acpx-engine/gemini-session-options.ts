@@ -3,6 +3,8 @@ import type { AcpRuntimeStatus } from "acpx/runtime";
 export interface GeminiSessionOption {
   key: string;
   value: string;
+  /** A rejection of an optional option is logged, never fatal (effort). */
+  optional?: boolean;
 }
 
 export interface GeminiSessionPlan {
@@ -48,21 +50,24 @@ function offeredIds(offered: OfferedOption[]): string {
   return offered.map((option) => option.id).join(", ") || "none";
 }
 
+function listedValue(values: string[] | null, effort: string): string | undefined {
+  return values?.find((value) => value.toLowerCase() === effort.toLowerCase());
+}
+
 function planEffort(effort: string, offered: OfferedOption[] | null, plan: GeminiSessionPlan): void {
-  // No report from the runtime: keep sending `effort`, as before.
-  if (!offered || offered.some((option) => option.id === "effort")) {
-    plan.options.push({ key: "effort", value: effort });
+  // No report from the runtime: still try `effort`; a rejection is nonfatal.
+  const direct = offered?.find((option) => option.id === "effort");
+  const level = offered?.find((option) => option.id === "thought_level");
+  const target = offered ? (direct ?? level) : { id: "effort", values: null };
+  // An option that lists no values accepts the requested one as is.
+  const value = target?.values ? listedValue(target.values, effort) : effort;
+  if (target && value) {
+    plan.options.push({ key: target.id, value, optional: true });
     return;
   }
-  const level = offered.find((option) => option.id === "thought_level");
-  const listed = level?.values?.find((value) => value.toLowerCase() === effort.toLowerCase());
-  if (level && listed) {
-    plan.options.push({ key: "thought_level", value: listed });
-    return;
-  }
-  const detail = level
-    ? `thought_level offers: ${level.values?.join(", ") ?? "no listed values"}`
-    : `offered config options: ${offeredIds(offered)}`;
+  const detail = target
+    ? `${target.id} offers: ${target.values?.join(", ")}`
+    : `offered config options: ${offeredIds(offered ?? [])}`;
   plan.warnings.push(`Gemini ACP: thinking effort "${effort}" not applied; ${detail}.`);
 }
 

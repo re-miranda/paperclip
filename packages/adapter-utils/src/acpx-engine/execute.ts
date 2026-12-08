@@ -101,7 +101,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { createEphemeralSessionEnvironmentStore } from "./ephemeral-session-environment.js";
-import { planGeminiSessionOptions } from "./gemini-session-options.js";
+import { planGeminiSessionOptions, type GeminiSessionOption } from "./gemini-session-options.js";
 import {
   createAcpRuntime,
   createAgentRegistry,
@@ -2874,7 +2874,7 @@ async function geminiSessionConfigOptions(input: {
   handle: AcpRuntimeHandle;
   prepared: AcpxPreparedRuntime;
   onLog: AdapterExecutionContext["onLog"];
-}): Promise<Array<{ key: string; value: string }>> {
+}): Promise<GeminiSessionOption[]> {
   const { prepared } = input;
   if (prepared.acpxAgent !== "gemini") return [];
   if (!prepared.requestedModel && !prepared.requestedThinkingEffort) return [];
@@ -2907,15 +2907,27 @@ async function applySessionConfigOptions(input: {
     throw new Error(message);
   }
   for (const option of options) {
-    await input.runtime.setConfigOption({
-      handle: input.handle,
-      key: option.key,
-      value: option.value,
-    });
+    if (!(await trySetConfigOption(input, option))) continue;
     await input.onLog(
       "stdout",
       `[paperclip] Applied ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
     );
+  }
+}
+
+/** Sets one option; a rejected optional option (effort) warns instead of throwing. */
+async function trySetConfigOption(
+  input: { runtime: AcpRuntime; handle: AcpRuntimeHandle; onLog: AdapterExecutionContext["onLog"] },
+  option: { key: string; value: string; optional?: boolean },
+): Promise<boolean> {
+  try {
+    await input.runtime.setConfigOption!({ handle: input.handle, key: option.key, value: option.value });
+    return true;
+  } catch (error) {
+    if (!option.optional) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    await input.onLog("stderr", `[paperclip] Config ${option.key}=${option.value} rejected, continuing: ${reason}\n`);
+    return false;
   }
 }
 

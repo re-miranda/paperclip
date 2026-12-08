@@ -204,6 +204,7 @@ async function runExecutor(
     runtimeTools?: AdapterRuntimeToolAccess;
     forwardRuntimeToolsEnv?: boolean;
     advertisedConfigOptions?: unknown[];
+    rejectConfigKeys?: string[];
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
@@ -232,7 +233,10 @@ async function runExecutor(
     createRuntime: (runtimeInput) => {
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
       return buildRuntime(
-        ({ key, value }) => configOptions.push({ key, value }),
+        ({ key, value }) => {
+          if (options.rejectConfigKeys?.includes(key)) throw new Error(`rejected ${key}=${value}`);
+          configOptions.push({ key, value });
+        },
         (input) => sessionInputs.push(input),
         (input) => {
           turnInputs.push(input);
@@ -843,6 +847,24 @@ describe("shared ACPX engine runtime behavior", () => {
         stream: "stderr",
         text: '[paperclip] Gemini ACP: thinking effort "max" not applied; thought_level offers: low, high.\n',
       });
+    });
+
+    it("warns and skips an unlisted value of an offered effort option", async () => {
+      const { configOptions, logs } = await run({ thinkingEffort: "max" }, [select("effort", ["low", "medium", "high"])]);
+      expect(configOptions).toEqual([]);
+      expect(logs).toContainEqual({
+        stream: "stderr",
+        text: '[paperclip] Gemini ACP: thinking effort "max" not applied; effort offers: low, medium, high.\n',
+      });
+    });
+
+    it("continues when the server rejects effort, including when no status is reported", async () => {
+      const { logs, result } = await runExecutor(
+        { agent: "gemini", thinkingEffort: "high" },
+        { rejectConfigKeys: ["effort"] },
+      );
+      expect(result.exitCode).toBe(0);
+      expect(logs.some((row) => row.stream === "stderr" && row.text.includes("effort=high rejected, continuing"))).toBe(true);
     });
 
     it("warns and skips effort when the session offers neither effort nor thought_level", async () => {
