@@ -1313,9 +1313,16 @@ describe("issue execution policy routes", () => {
     it("still stops the reviewer's run for a valid request-changes handoff", async () => {
       const app = await arrangeActiveReview();
       mockHeartbeatService.cancelRun.mockResolvedValueOnce({ status: "cancelled" } as never);
+      // The request-changes verdict is stored in the update's transaction.
+      const storedDecisions: unknown[] = [];
+      mockDb.transaction.mockImplementationOnce(async (callback) => callback({
+        select: mockDbSelect,
+        insert: () => ({ values: async (row: unknown) => { storedDecisions.push(row); } }),
+      } as never));
       const res = await request(app).patch(`/api/issues/${issueId}`)
         .send({ status: "in_progress", comment: "Changes requested: fix it" });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(storedDecisions).toEqual([expect.objectContaining({ issueId, outcome: "changes_requested" })]);
       expect(mockIssueService.assertIssueReassignmentAllowed).toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!).toBeGreaterThan(
         mockIssueService.assertIssueReassignmentAllowed.mock.invocationCallOrder[0]!,
