@@ -9386,8 +9386,20 @@ export function issueService(db: Db) {
 
     /**
      * Runs the save-time refusals (conversation identity, channel binding, status,
-     * blockers, assignee eligibility) before anything is saved, so the route can refuse an update before it stops a run (MIR-3279).
-     * Same answer as `update` would give: the checks are shared.
+     * blockers, assignee eligibility) before anything is saved, so the route can
+     * refuse an update before it stops a run (MIR-3279). Same answer as `update`
+     * would give: the checks are shared.
+     *
+     * Not checked here: invalid `labelIds`, and the project, parent, workspace and
+     * privacy fields, plus any other `update` refusal outside the list above. A
+     * request that `update` refuses for one of those still stops the outgoing run
+     * first. Accepted on purpose: owner decision in MIR-3313. Before adding
+     * another copy of an `update` refusal here, read that task: the alternative
+     * (run `update`, then stop the run) was considered and not chosen.
+     *
+     * Example: reassigning to an agent while `blockedByIssueIds` has an open
+     * blocker and the status is `in_progress` throws 422 "Issue is blocked by
+     * unresolved blockers".
      */
     assertIssueReassignmentAllowed: async (
       existing: {
