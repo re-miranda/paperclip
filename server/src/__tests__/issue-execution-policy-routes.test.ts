@@ -57,10 +57,15 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
 })));
 const mockDbSelectFrom = vi.hoisted(() => vi.fn((_table: unknown): { where: (...args: never[]) => unknown } => ({ where: mockDbSelectWhere })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
+// Rows the route inserts inside its update transaction (e.g. a review decision).
+const storedTransactionRows = vi.hoisted(() => [] as unknown[]);
+const mockTransactionInsert = vi.hoisted(() => vi.fn(() => ({
+  values: async (row: unknown) => { storedTransactionRows.push(row); },
+})));
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
-  transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect }) => Promise<unknown>) =>
-    callback({ select: mockDbSelect })),
+  transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect; insert: typeof mockTransactionInsert }) => Promise<unknown>) =>
+    callback({ select: mockDbSelect, insert: mockTransactionInsert })),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn(async (_db: unknown, _input: unknown) => undefined));
@@ -226,6 +231,7 @@ describe("issue execution policy routes", () => {
   beforeEach(() => {
     lastRouteError = undefined;
     vi.clearAllMocks();
+    storedTransactionRows.length = 0;
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
@@ -1324,16 +1330,10 @@ describe("issue execution policy routes", () => {
     it("still stops the reviewer's run for a valid request-changes handoff", async () => {
       const app = await arrangeActiveReview();
       mockHeartbeatService.cancelRun.mockResolvedValueOnce({ status: "cancelled" } as never);
-      // The request-changes verdict is stored in the update's transaction.
-      const storedDecisions: unknown[] = [];
-      mockDb.transaction.mockImplementationOnce(async (callback) => callback({
-        select: mockDbSelect,
-        insert: () => ({ values: async (row: unknown) => { storedDecisions.push(row); } }),
-      } as never));
       const res = await request(app).patch(`/api/issues/${issueId}`)
         .send({ status: "in_progress", comment: "Changes requested: fix it" });
       expect(res.status, `${JSON.stringify(res.body)} ${describeRouteError()}`).toBe(200);
-      expect(storedDecisions).toEqual([expect.objectContaining({ issueId, outcome: "changes_requested" })]);
+      expect(storedTransactionRows).toEqual([expect.objectContaining({ issueId, outcome: "changes_requested" })]);
       expect(mockIssueService.assertIssueReassignmentAllowed).toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!).toBeGreaterThan(
         mockIssueService.assertIssueReassignmentAllowed.mock.invocationCallOrder[0]!,
