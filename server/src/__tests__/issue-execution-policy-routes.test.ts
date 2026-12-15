@@ -199,8 +199,18 @@ async function createApp(actor?: TestActor) {
     next();
   });
   app.use("/api", issueRoutes(mockDb as any, {} as any));
+  // A 500 hides its cause from the response; keep it so a failing test can show it.
+  app.use((err: unknown, _req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    lastRouteError = err;
+    next(err);
+  });
   app.use(errorHandler);
   return app;
+}
+
+let lastRouteError: unknown;
+function describeRouteError(): string {
+  return lastRouteError instanceof Error ? (lastRouteError.stack ?? lastRouteError.message) : String(lastRouteError);
 }
 
 describe("issue execution policy routes", () => {
@@ -214,6 +224,7 @@ describe("issue execution policy routes", () => {
   });
 
   beforeEach(() => {
+    lastRouteError = undefined;
     vi.clearAllMocks();
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -1321,7 +1332,7 @@ describe("issue execution policy routes", () => {
       } as never));
       const res = await request(app).patch(`/api/issues/${issueId}`)
         .send({ status: "in_progress", comment: "Changes requested: fix it" });
-      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.status, `${JSON.stringify(res.body)} ${describeRouteError()}`).toBe(200);
       expect(storedDecisions).toEqual([expect.objectContaining({ issueId, outcome: "changes_requested" })]);
       expect(mockIssueService.assertIssueReassignmentAllowed).toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!).toBeGreaterThan(
