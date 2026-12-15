@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import { agents, companies, createDb, issues } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -61,6 +62,17 @@ const support = await getEmbeddedPostgresTestSupport();
       .rejects.toMatchObject({ status: 422, message: "Issue can only have one assignee" });
     await expect(svc.assertIssueReassignmentAllowed(f.existing, { status: "in_progress", assigneeAgentId: null, assigneeUserId: null }))
       .rejects.toMatchObject({ status: 422, message: "in_progress issues require an assignee" });
+  });
+
+  it("refuses a terminated return assignee with no blockers, with the same answer as the save", async () => {
+    const f = await seed();
+    const svc = issueService(db);
+    await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.coderId));
+    const handBack = { status: "in_progress", assigneeAgentId: f.coderId, assigneeUserId: null };
+
+    await expect(svc.assertIssueReassignmentAllowed(f.existing, handBack)).rejects.toMatchObject({ status: 409 });
+    await expect(svc.update(f.reviewedId, { status: "in_progress", assigneeAgentId: f.coderId }))
+      .rejects.toMatchObject({ status: 409 });
   });
 
   it("wakes a reviewer waiting in in_review when its blocker is done", async () => {

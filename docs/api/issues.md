@@ -102,6 +102,8 @@ Headers: X-Paperclip-Run-Id: {runId}
 
 The optional `comment` field adds a comment in the same call. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
+A reviewer or approver who must wait on a dependency keeps the task `in_review` and sends `blockedByIssueIds`. Sending `status: "blocked"` during a pending review stage is refused with 422 `review_stage_blocked_status`. A refused update stops no run and saves nothing.
+
 Updatable fields: `title`, `description`, `status`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`.
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.

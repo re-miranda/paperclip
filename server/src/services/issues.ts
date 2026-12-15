@@ -7744,6 +7744,34 @@ export function issueService(db: Db) {
     });
   }
 
+  /**
+   * The save-time assignee refusals (agent eligibility, user membership) that
+   * `update` applies after the readiness check. The route's precheck shares it
+   * so a refused hand-back never stops a run first (MIR-3279).
+   *
+   * Example: a terminated return assignee on `in_progress` throws 409
+   * `agent_not_assignable`.
+   */
+  async function assertNextAssigneesAssignable(
+    dbOrTx: Pick<Db, "select">,
+    companyId: string,
+    next: {
+      status?: string;
+      assigneeAgentId: string | null | undefined;
+      agentIdInRequest: boolean;
+      assigneeUserIdInRequest: string | null | undefined;
+    },
+  ) {
+    const shouldValidateAgent =
+      Boolean(next.assigneeAgentId) && (next.agentIdInRequest || next.status === "in_progress");
+    if (shouldValidateAgent) {
+      await assertAssignableAgent(dbOrTx as Db, companyId, next.assigneeAgentId, { kind: "work" });
+    }
+    if (next.assigneeUserIdInRequest) {
+      await assertAssignableUser(companyId, next.assigneeUserIdInRequest);
+    }
+  }
+
   async function assertAssignableUser(companyId: string, userId: string) {
     const membership = await db
       .select({ id: companyMemberships.id })
@@ -9292,10 +9320,18 @@ export function issueService(db: Db) {
      * saved, so the route can refuse an update before it stops a run (MIR-3279).
      * Same answer as `update` would give: the checks are shared.
      */
-    assertIssueReassignmentAllowed: (
-      existing: { id: string; companyId: string },
+    assertIssueReassignmentAllowed: async (
+      existing: { id: string; companyId: string; assigneeAgentId?: string | null },
       next: AssignmentReadinessInput,
-    ) => assertAssignmentReadiness(db, existing, next),
+    ) => {
+      await assertAssignmentReadiness(db, existing, next);
+      await assertNextAssigneesAssignable(db, existing.companyId, {
+        status: next.status,
+        assigneeAgentId: next.assigneeAgentId,
+        agentIdInRequest: next.assigneeAgentId !== existing.assigneeAgentId,
+        assigneeUserIdInRequest: next.assigneeUserId,
+      });
+    },
 
     getById: async (raw: string) => {
       const id = raw.trim();
@@ -11942,24 +11978,12 @@ export function issueService(db: Db) {
         assigneeUserId: nextAssigneeUserId,
         blockedByIssueIds,
       });
-      const shouldValidateNextAssignee =
-        Boolean(nextAssigneeAgentId) &&
-        (issueData.assigneeAgentId !== undefined ||
-          patch.status === "in_progress");
-      if (shouldValidateNextAssignee) {
-        await assertAssignableAgent(
-          dbOrTx as Db,
-          existing.companyId,
-          nextAssigneeAgentId,
-          { kind: "work" },
-        );
-      }
-      if (issueData.assigneeUserId) {
-        await assertAssignableUser(
-          existing.companyId,
-          issueData.assigneeUserId,
-        );
-      }
+      await assertNextAssigneesAssignable(dbOrTx, existing.companyId, {
+        status: patch.status,
+        assigneeAgentId: nextAssigneeAgentId,
+        agentIdInRequest: issueData.assigneeAgentId !== undefined,
+        assigneeUserIdInRequest: issueData.assigneeUserId,
+      });
       let nextProjectId =
         issueData.projectId !== undefined
           ? issueData.projectId
