@@ -9409,10 +9409,12 @@ export function issueService(db: Db) {
       });
       await assertChannelBindingKeepsAgent(db, existing, agentChange);
       if (next.status) assertTransition(existing.status, next.status);
+      // Same order as `update`: unresolved blockers are answered before the
+      // blocker list itself is validated, so both give the same refusal.
+      await assertAssignmentReadiness(db, existing, next);
       if (next.blockedByIssueIds !== undefined) {
         await assertBlockerReferencesValid(existing.id, existing.companyId, next.blockedByIssueIds, db);
       }
-      await assertAssignmentReadiness(db, existing, next);
       await assertNextAssigneesAssignable(db, existing.companyId, {
         status: next.status,
         assigneeAgentId: next.assigneeAgentId,

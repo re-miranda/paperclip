@@ -111,23 +111,29 @@ const support = await getEmbeddedPostgresTestSupport();
       .rejects.toMatchObject({ status: 422, message: expect.stringContaining("Conversation identity is fixed") });
   });
 
-  it("refuses unknown, self and cyclic blockers, as the save does", async () => {
+  it("gives unknown, self and cyclic blocker lists the same refusal as the save", async () => {
     const f = await seed();
     const svc = issueService(db);
     const handBack = { status: "in_progress", assigneeAgentId: f.coderId, assigneeUserId: null };
-    const unknownId = randomUUID();
     await svc.update(f.blockerId, { blockedByIssueIds: [f.reviewedId] });
 
-    for (const [blockers, message] of [
-      [[unknownId], "Blocked-by issues must belong to the same company"],
-      [[f.reviewedId], "Issue cannot be blocked by itself"],
-      [[f.blockerId], expect.stringContaining("cycle")],
-    ] as const) {
-      await expect(svc.assertIssueReassignmentAllowed(f.existing, { ...handBack, blockedByIssueIds: [...blockers] }))
-        .rejects.toMatchObject({ status: 422, message });
-      await expect(svc.update(f.reviewedId, { ...handBack, blockedByIssueIds: [...blockers] }))
-        .rejects.toMatchObject({ status: 422, message });
+    for (const blockedByIssueIds of [[randomUUID()], [f.reviewedId], [f.blockerId]]) {
+      const saved = await svc.update(f.reviewedId, { ...handBack, blockedByIssueIds }).catch((error) => error);
+      expect(saved).toMatchObject({ status: 422 });
+      await expect(svc.assertIssueReassignmentAllowed(f.existing, { ...handBack, blockedByIssueIds }))
+        .rejects.toMatchObject({ status: saved.status, message: saved.message });
     }
+  });
+
+  it("refuses an unknown blocker id with a non-in_progress status, as the save does", async () => {
+    const f = await seed();
+    const svc = issueService(db);
+    const next = { status: "in_review", assigneeAgentId: f.coderId, assigneeUserId: null, blockedByIssueIds: [randomUUID()] };
+
+    await expect(svc.assertIssueReassignmentAllowed(f.existing, next))
+      .rejects.toMatchObject({ status: 422, message: "Blocked-by issues must belong to the same company" });
+    await expect(svc.update(f.reviewedId, next))
+      .rejects.toMatchObject({ status: 422, message: "Blocked-by issues must belong to the same company" });
   });
 
   it("wakes a reviewer waiting in in_review when its blocker is done", async () => {
