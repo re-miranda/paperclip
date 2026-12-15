@@ -16,6 +16,7 @@ vi.mock("../services/execution-blocker.js", () => ({
 }));
 
 const mockIssueService = vi.hoisted(() => ({
+  assertIssueReassignmentAllowed: vi.fn(async () => undefined),
   getById: vi.fn(),
   getByIdForUpdate: vi.fn(),
   assertCheckoutOwner: vi.fn(),

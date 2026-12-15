@@ -877,6 +877,73 @@ describe("issue execution policy transitions", () => {
       ).toThrow(/Requesting changes requires a comment.*same PATCH request.*prior comments are not considered/);
     });
 
+    describe("blocked from the active participant (MIR-3279)", () => {
+      const pendingReview = {
+        status: "in_review" as const,
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: {
+          status: "pending" as const,
+          currentStageId: reviewStageId,
+          currentStageIndex: 0,
+          currentStageType: "review" as const,
+          currentParticipant: { type: "agent" as const, agentId: qaAgentId },
+          returnAssignee: { type: "agent" as const, agentId: coderAgentId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      };
+
+      it("refuses blocked from the active agent reviewer, with or without a comment", () => {
+        for (const commentBody of ["Waiting on the other task", null]) {
+          let thrown: unknown;
+          try {
+            applyIssueExecutionPolicyTransition({
+              issue: pendingReview,
+              policy,
+              requestedStatus: "blocked",
+              requestedAssigneePatch: {},
+              actor: { agentId: qaAgentId },
+              commentBody,
+            });
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown).toMatchObject({
+            status: 422,
+            message: "To wait during a review, keep the task in_review with blockedByIssueIds.",
+            details: { code: "review_stage_blocked_status" },
+          });
+        }
+      });
+
+      it("leaves board override and other statuses unchanged", () => {
+        const boardResult = applyIssueExecutionPolicyTransition({
+          issue: pendingReview,
+          policy,
+          requestedStatus: "blocked",
+          requestedAssigneePatch: {},
+          actor: { userId: boardUserId },
+          allowBoardOverride: true,
+          commentBody: "Parking this",
+        });
+        expect(boardResult.patch).toEqual({ executionState: null });
+
+        const changes = applyIssueExecutionPolicyTransition({
+          issue: pendingReview,
+          policy,
+          requestedStatus: "in_progress",
+          requestedAssigneePatch: {},
+          actor: { agentId: qaAgentId },
+          commentBody: "Fix the thing",
+        });
+        expect(changes.decision).toMatchObject({ outcome: "changes_requested" });
+        expect(changes.patch).toMatchObject({ status: "in_progress", assigneeAgentId: coderAgentId });
+      });
+    });
+
     it("whitespace-only comment is treated as empty", () => {
       expect(() =>
         applyIssueExecutionPolicyTransition({

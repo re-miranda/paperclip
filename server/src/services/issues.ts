@@ -2908,6 +2908,55 @@ async function listUnresolvedBlockerIssueIds(
     )
     .then((rows) => rows.map((row) => row.id));
 }
+type AssignmentReadinessInput = {
+  status?: string;
+  assigneeAgentId: string | null | undefined;
+  assigneeUserId: string | null | undefined;
+  blockedByIssueIds?: string[];
+};
+
+/**
+ * The save-time refusals that depend only on the effective status, assignee and
+ * blockers. `update` and `assertReassignmentAllowed` share it so the route can
+ * refuse before stopping a run with exactly the answer the save would give
+ * (MIR-3279).
+ *
+ * Example: status "in_progress" with a not-done blocker throws 422
+ * "Issue is blocked by unresolved blockers".
+ */
+async function assertAssignmentReadiness(
+  dbOrTx: Pick<Db, "select">,
+  existing: { id: string; companyId: string },
+  next: AssignmentReadinessInput,
+) {
+  if (next.assigneeAgentId && next.assigneeUserId) {
+    throw unprocessable("Issue can only have one assignee");
+  }
+  if (next.status !== "in_progress") return;
+  if (!next.assigneeAgentId && !next.assigneeUserId) {
+    throw unprocessable("in_progress issues require an assignee");
+  }
+  const dependencyReadiness =
+    next.blockedByIssueIds === undefined
+      ? (await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [existing.id])).get(existing.id)
+      : null;
+  const unresolvedBlockerIssueIds =
+    next.blockedByIssueIds !== undefined
+      ? await listUnresolvedBlockerIssueIds(dbOrTx, existing.companyId, next.blockedByIssueIds)
+      : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+  if (unresolvedBlockerIssueIds.length === 0) return;
+  const unresolvedBlockers = await listUnresolvedBlockerDetails(
+    dbOrTx,
+    existing.companyId,
+    unresolvedBlockerIssueIds,
+    dependencyReadiness?.pendingFinalizeBlockerIssueIds,
+  );
+  throw unprocessable("Issue is blocked by unresolved blockers", {
+    unresolvedBlockerIssueIds,
+    unresolvedBlockers,
+  });
+}
+
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
   companyId: string,
@@ -9238,6 +9287,16 @@ export function issueService(db: Db) {
       };
     },
 
+    /**
+     * Runs the save-time status/assignee/blocker refusals before anything is
+     * saved, so the route can refuse an update before it stops a run (MIR-3279).
+     * Same answer as `update` would give: the checks are shared.
+     */
+    assertIssueReassignmentAllowed: (
+      existing: { id: string; companyId: string },
+      next: AssignmentReadinessInput,
+    ) => assertAssignmentReadiness(db, existing, next),
+
     getById: async (raw: string) => {
       const id = raw.trim();
       const identifier = normalizeIssueReferenceIdentifier(id);
@@ -11877,48 +11936,12 @@ export function issueService(db: Db) {
           ? issueData.assigneeUserId
           : existing.assigneeUserId;
 
-      if (nextAssigneeAgentId && nextAssigneeUserId) {
-        throw unprocessable("Issue can only have one assignee");
-      }
-      if (
-        patch.status === "in_progress" &&
-        !nextAssigneeAgentId &&
-        !nextAssigneeUserId
-      ) {
-        throw unprocessable("in_progress issues require an assignee");
-      }
-      if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
-          blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
-                dbOrTx,
-                existing.companyId,
-                blockedByIssueIds,
-              )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
-        if (unresolvedBlockerIssueIds.length > 0) {
-          const unresolvedBlockers = await listUnresolvedBlockerDetails(
-            dbOrTx,
-            existing.companyId,
-            unresolvedBlockerIssueIds,
-            dependencyReadiness?.pendingFinalizeBlockerIssueIds,
-          );
-          throw unprocessable("Issue is blocked by unresolved blockers", {
-            unresolvedBlockerIssueIds,
-            unresolvedBlockers,
-          });
-        }
-      }
+      await assertAssignmentReadiness(dbOrTx, existing, {
+        status: patch.status,
+        assigneeAgentId: nextAssigneeAgentId,
+        assigneeUserId: nextAssigneeUserId,
+        blockedByIssueIds,
+      });
       const shouldValidateNextAssignee =
         Boolean(nextAssigneeAgentId) &&
         (issueData.assigneeAgentId !== undefined ||

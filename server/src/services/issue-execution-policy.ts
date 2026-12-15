@@ -77,6 +77,7 @@ const CHANGES_REQUESTED_STATUS: IssueExecutionState["status"] = "changes_request
 const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review";
 const MONITOR_BOUNDS_EXHAUSTED_MESSAGE = "Monitor bounds are already exhausted";
 const STAGE_DECISION_COMMENT_HINT = "Include the decision comment in the same PATCH request; prior comments are not considered.";
+const REVIEW_STAGE_BLOCKED_MESSAGE = "To wait during a review, keep the task in_review with blockedByIssueIds.";
 export const REDACTED_ISSUE_MONITOR_EXTERNAL_REF = "[redacted]";
 
 function normalizeMonitorNotes(notes: string | null | undefined) {
@@ -888,6 +889,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       ) {
         patch.executionState = null;
         return { patch };
+      }
+
+      // `blocked` is not a verdict: read as one it cancelled the reviewer's own
+      // run and lost the save (MIR-3279; upstream issue #24634).
+      if (requestedStatus === "blocked") {
+        throw unprocessable(REVIEW_STAGE_BLOCKED_MESSAGE, { code: "review_stage_blocked_status" });
       }
 
       if (requestedStatus && requestedStatus !== "in_review") {

@@ -15414,6 +15414,16 @@ export function issueRoutes(
         }
       }
 
+      // A refusal the save would give must come before the run is stopped,
+      // or the run is gone and nothing is saved (MIR-3279; upstream PR #23436).
+      if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
+        await svc.assertIssueReassignmentAllowed(existing, {
+          status: updateFields.status as string | undefined,
+          assigneeAgentId: nextAssigneeAgentId,
+          assigneeUserId: nextAssigneeUserId,
+          blockedByIssueIds: updateFields.blockedByIssueIds as string[] | undefined,
+        });
+      }
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
