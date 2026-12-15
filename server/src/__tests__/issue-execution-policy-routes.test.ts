@@ -1255,6 +1255,7 @@ describe("issue execution policy routes", () => {
       mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
         ...issue, ...patch, updatedAt: new Date(),
       }));
+      mockIssueService.addComment.mockResolvedValue({ id: "comment-1", issueId, companyId: "company-1", body: "decision" });
       mockHeartbeatService.getRun.mockResolvedValue({
         id: reviewerRunId, status: "running", agentId: reviewerId, companyId: "company-1",
         runtimeMode: "legacy", contextSnapshot: { issueId },
@@ -1300,7 +1301,7 @@ describe("issue execution policy routes", () => {
       const app = await arrangeActiveReview();
       const res = await request(app).patch(`/api/issues/${issueId}`)
         .send({ status: "in_review", blockedByIssueIds: [blockerId], comment: "Waiting for the dependency" });
-      expect(res.status).toBe(200);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
       expect(mockIssueService.update).toHaveBeenCalledWith(
         issueId,
@@ -1314,7 +1315,7 @@ describe("issue execution policy routes", () => {
       mockHeartbeatService.cancelRun.mockResolvedValueOnce({ status: "cancelled" } as never);
       const res = await request(app).patch(`/api/issues/${issueId}`)
         .send({ status: "in_progress", comment: "Changes requested: fix it" });
-      expect(res.status).toBe(200);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockIssueService.assertIssueReassignmentAllowed).toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!).toBeGreaterThan(
         mockIssueService.assertIssueReassignmentAllowed.mock.invocationCallOrder[0]!,
