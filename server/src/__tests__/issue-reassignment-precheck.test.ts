@@ -111,6 +111,25 @@ const support = await getEmbeddedPostgresTestSupport();
       .rejects.toMatchObject({ status: 422, message: expect.stringContaining("Conversation identity is fixed") });
   });
 
+  it("refuses unknown, self and cyclic blockers, as the save does", async () => {
+    const f = await seed();
+    const svc = issueService(db);
+    const handBack = { status: "in_progress", assigneeAgentId: f.coderId, assigneeUserId: null };
+    const unknownId = randomUUID();
+    await svc.update(f.blockerId, { blockedByIssueIds: [f.reviewedId] });
+
+    for (const [blockers, message] of [
+      [[unknownId], "Blocked-by issues must belong to the same company"],
+      [[f.reviewedId], "Issue cannot be blocked by itself"],
+      [[f.blockerId], expect.stringContaining("cycle")],
+    ] as const) {
+      await expect(svc.assertIssueReassignmentAllowed(f.existing, { ...handBack, blockedByIssueIds: [...blockers] }))
+        .rejects.toMatchObject({ status: 422, message });
+      await expect(svc.update(f.reviewedId, { ...handBack, blockedByIssueIds: [...blockers] }))
+        .rejects.toMatchObject({ status: 422, message });
+    }
+  });
+
   it("wakes a reviewer waiting in in_review when its blocker is done", async () => {
     const f = await seed();
     const svc = issueService(db);

@@ -8141,6 +8141,36 @@ export function issueService(db: Db) {
     );
   }
 
+  /**
+   * The read-only refusals for a requested blocker list: self-block, unknown or
+   * foreign-company blockers, and cycles. `syncBlockedByIssueIds` applies them
+   * under its row locks; the route's pre-stop check applies them first so a
+   * refused handoff never stops a run (MIR-3279).
+   *
+   * Example: a well-formed UUID that is not an issue throws 422 "Blocked-by
+   * issues must belong to the same company".
+   */
+  async function assertBlockerReferencesValid(
+    issueId: string,
+    companyId: string,
+    blockedByIssueIds: string[],
+    dbOrTx: DbReader,
+  ) {
+    const deduped = [...new Set(blockedByIssueIds)];
+    if (deduped.some((candidate) => candidate === issueId)) {
+      throw unprocessable("Issue cannot be blocked by itself");
+    }
+    if (deduped.length === 0) return;
+    const relatedIssues = await dbOrTx
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, deduped)));
+    if (relatedIssues.length !== deduped.length) {
+      throw unprocessable("Blocked-by issues must belong to the same company");
+    }
+    await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
+  }
+
   async function syncBlockedByIssueIds(
     issueId: string,
     companyId: string,
@@ -8161,18 +8191,7 @@ export function issueService(db: Db) {
             ORDER BY ${issues.id}
             FOR UPDATE`,
       );
-      const relatedIssues = await dbOrTx
-        .select({ id: issues.id })
-        .from(issues)
-        .where(
-          and(eq(issues.companyId, companyId), inArray(issues.id, deduped)),
-        );
-      if (relatedIssues.length !== deduped.length) {
-        throw unprocessable(
-          "Blocked-by issues must belong to the same company",
-        );
-      }
-      await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
+      await assertBlockerReferencesValid(issueId, companyId, deduped, dbOrTx);
     }
 
     await notifyIssueAttentionRetentionWork(dbOrTx, { companyId, issueId });
@@ -9390,6 +9409,9 @@ export function issueService(db: Db) {
       });
       await assertChannelBindingKeepsAgent(db, existing, agentChange);
       if (next.status) assertTransition(existing.status, next.status);
+      if (next.blockedByIssueIds !== undefined) {
+        await assertBlockerReferencesValid(existing.id, existing.companyId, next.blockedByIssueIds, db);
+      }
       await assertAssignmentReadiness(db, existing, next);
       await assertNextAssigneesAssignable(db, existing.companyId, {
         status: next.status,
