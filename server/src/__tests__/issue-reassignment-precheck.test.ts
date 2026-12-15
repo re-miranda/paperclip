@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, companies, createDb, issues } from "@paperclipai/db";
+import {
+  agents, chatConversations, chatEndpoints, companies, createDb, issues, toolApplications, toolConnections,
+} from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -31,7 +33,9 @@ const support = await getEmbeddedPostgresTestSupport();
       { id: blockerId, companyId, title: "Blocker", status: "todo" },
       { id: reviewedId, companyId, title: "Under review", status: "in_review", assigneeAgentId: reviewerId },
     ]);
-    return { companyId, reviewerId, coderId, blockerId, reviewedId, existing: { id: reviewedId, companyId } };
+    return { companyId, reviewerId, coderId, blockerId, reviewedId, existing: {
+      id: reviewedId, companyId, status: "in_review", assigneeAgentId: reviewerId, assigneeUserId: null, conversationAgentId: null,
+    } };
   }
 
   it("refuses in_progress while a stored blocker is open, and accepts it once the request clears the blockers", async () => {
@@ -73,6 +77,38 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(svc.assertIssueReassignmentAllowed(f.existing, handBack)).rejects.toMatchObject({ status: 409 });
     await expect(svc.update(f.reviewedId, { status: "in_progress", assigneeAgentId: f.coderId }))
       .rejects.toMatchObject({ status: 409 });
+  });
+
+  it("refuses an agent change on a channel-bound task, as the save does", async () => {
+    const f = await seed();
+    const svc = issueService(db);
+    const applicationId = randomUUID(), connectionId = randomUUID(), endpointId = randomUUID();
+    await db.insert(toolApplications).values({ id: applicationId, companyId: f.companyId, name: "Slack", type: "chat" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId: f.companyId, applicationId, name: "Slack", uid: connectionId, transport: "chat_sdk", connectionPurpose: "channel" });
+    await db.insert(chatEndpoints).values({ id: endpointId, companyId: f.companyId, connectionId, provider: "slack", publicId: endpointId, assignedAgentId: f.reviewerId });
+    await db.insert(chatConversations).values({ companyId: f.companyId, endpointId, issueId: f.reviewedId, externalConversationId: "c1", externalLabel: "C1", state: "active" });
+    const handBack = { status: "in_progress", assigneeAgentId: f.coderId, assigneeUserId: null };
+
+    await expect(svc.assertIssueReassignmentAllowed(f.existing, handBack))
+      .rejects.toMatchObject({ status: 409, details: { code: "chat_binding_agent_locked" } });
+    await expect(svc.update(f.reviewedId, { status: "in_progress", assigneeAgentId: f.coderId }))
+      .rejects.toMatchObject({ status: 409, details: { code: "chat_binding_agent_locked" } });
+    await expect(svc.assertIssueReassignmentAllowed(f.existing, { ...handBack, assigneeAgentId: f.reviewerId }))
+      .resolves.toBeUndefined();
+  });
+
+  it("refuses moving a conversation task to another agent, as the save does", async () => {
+    const f = await seed();
+    const svc = issueService(db);
+    await db.update(issues)
+      .set({ conversationAgentId: f.reviewerId, conversationUserId: "user-1", conversationState: "active" })
+      .where(eq(issues.id, f.reviewedId));
+    const existing = { ...f.existing, conversationAgentId: f.reviewerId };
+
+    await expect(svc.assertIssueReassignmentAllowed(existing, { status: "in_progress", assigneeAgentId: f.coderId, assigneeUserId: null }))
+      .rejects.toMatchObject({ status: 422, message: expect.stringContaining("Conversation identity is fixed") });
+    await expect(svc.update(f.reviewedId, { status: "in_progress", assigneeAgentId: f.coderId }))
+      .rejects.toMatchObject({ status: 422, message: expect.stringContaining("Conversation identity is fixed") });
   });
 
   it("wakes a reviewer waiting in in_review when its blocker is done", async () => {
