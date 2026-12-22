@@ -4440,7 +4440,10 @@ export function heartbeatService(
 
   async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
     await cancelInvocationsForAgentsInternal(agentIds, reason, options);
-    const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
+    // Every historical run is read here; output and context columns would exhaust the heap (upstream #26168).
+    const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
+    }).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
     const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))
       .where(and(inArray(heartbeatRuns.agentId, agentIds),
