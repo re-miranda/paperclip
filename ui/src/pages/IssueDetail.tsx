@@ -148,6 +148,7 @@ import {
   extractIssueTimelineEvents,
   extractIssueWorkModeChanges,
 } from "../lib/issue-timeline-events";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
@@ -3867,25 +3868,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!selectedCompanyId,
   });
   // Bounded pool of recently-updated issues to back the `@task` reference picker.
-  // The picker filters this list client-side by identifier/title. It is a large
-  // read (full rows) that never affects the first chat frame, so it starts once
-  // the page's own reads have finished.
+  // The picker filters this list client-side by identifier/title. It never affects
+  // the first chat frame, so it starts once the page's own reads have finished.
   const mentionPoolReady = usePageSettled();
-  const { data: mentionIssues = EMPTY_ISSUES } = useQuery({
-    queryKey: resolvedCompanyId
-      ? queryKeys.issues.mentionPool(resolvedCompanyId)
-      : ["issues", "mention-pool", "pending"],
-    queryFn: () =>
-      issuesApi.list(resolvedCompanyId!, {
-        limit: 100,
-        sortField: "updated",
-        sortDir: "desc",
-      }),
+  const { data: mentionIssues } = useQuery({
+    ...mentionPoolIndexQuery(resolvedCompanyId),
     enabled: !!resolvedCompanyId && mentionPoolReady,
-    staleTime: 60_000,
-    placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
-      resolvedCompanyId ?? "pending",
-    ),
   });
 
   const { data: session, isFetched: sessionResolved, dataUpdatedAt: sessionUpdatedAt } = useQuery({
