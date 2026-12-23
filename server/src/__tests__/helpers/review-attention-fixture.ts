@@ -241,8 +241,9 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
 
   // What the fixture is built to produce, stated without the classification:
   // the kinds of the paths that cover each review, or why it is stalled.
+  // Variant 4 is assigned to a person with no card: that alone covers nothing (MIR-2730).
   const kindsByVariant: Record<number, string[]> = {
-    4: ["human_reviewer"], 5: ["execution_participant"], 7: ["execution_participant"], 8: ["monitor"],
+    4: [], 5: ["execution_participant"], 7: ["execution_participant"], 8: ["monitor"],
     9: ["interaction"], 10: ["approval"], 11: ["queued_wake"], 12: ["active_run"], 13: ["recovery"],
     15: externalWaits.length > 0 ? ["external_response"] : [],
   };
@@ -255,7 +256,8 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
       stalledReason: kinds.length > 0 ? null
         : variant === 6 ? "current participant agent is paused"
           : variant === 14 ? "its current participant cannot be resolved"
-            : "is in review with an agent assignee but no participant",
+            : variant === 4 ? "without a maintained action path"
+              : "is in review with an agent assignee but no participant",
     };
   });
 

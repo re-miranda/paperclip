@@ -21,6 +21,7 @@ const mockLogActivity = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<u
 const mockFindExistingIssueBlockersResolvedWakeForReadyState = vi.hoisted(() => vi.fn(async () => null));
 const mockIssueService = vi.hoisted(() => ({
   assertCheckoutOwner: vi.fn(async () => ({ adoptedFromRunId: null })),
+  assertIssueReassignmentAllowed: vi.fn(async () => undefined),
   getAncestors: vi.fn(),
   getById: vi.fn(),
   getByIdForUpdate: vi.fn(),

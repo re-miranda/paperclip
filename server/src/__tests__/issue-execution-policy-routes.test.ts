@@ -6,6 +6,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 
 const mockIssueService = vi.hoisted(() => ({
+  assertIssueReassignmentAllowed: vi.fn(async () => undefined),
   getById: vi.fn(),
   getByIdForUpdate: vi.fn(),
   findOpenAncestorCreatedByAgent: vi.fn(async () => null),
@@ -60,6 +61,7 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
 const mockDbSelectFrom = vi.hoisted(() => vi.fn((_table: unknown): { where: (...args: never[]) => unknown } => ({ where: mockDbSelectWhere })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
 const mockDbInsertValues = vi.hoisted(() => vi.fn(async (_row: unknown) => []));
+
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
   transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect; insert: () => { values: typeof mockDbInsertValues } }) => Promise<unknown>) =>
@@ -203,8 +205,18 @@ async function createApp(actor?: TestActor) {
     next();
   });
   app.use("/api", issueRoutes(mockDb as any, {} as any));
+  // A 500 hides its cause from the response; keep it so a failing test can show it.
+  app.use((err: unknown, _req: express.Request, _res: express.Response, next: express.NextFunction) => {
+    lastRouteError = err;
+    next(err);
+  });
   app.use(errorHandler);
   return app;
+}
+
+let lastRouteError: unknown;
+function describeRouteError(): string {
+  return lastRouteError instanceof Error ? (lastRouteError.stack ?? lastRouteError.message) : String(lastRouteError);
 }
 
 describe("issue execution policy routes", () => {
@@ -218,6 +230,7 @@ describe("issue execution policy routes", () => {
   });
 
   beforeEach(() => {
+    lastRouteError = undefined;
     vi.clearAllMocks();
     mockIssueService.assertCheckoutOwner.mockResolvedValue({ adoptedFromRunId: null });
     mockIssueService.getByIdForUpdate.mockImplementation(async () => mockIssueService.getById());
@@ -1447,6 +1460,106 @@ describe("issue execution policy routes", () => {
     expect(res.body).toMatchObject({ details: { code: "issue_monitor_check_deferred", reason } });
     if (reason === "monitor_replaced") expect(res.body.error).toContain("monitor changed");
     expect(res.body.ok).toBeUndefined();
+  });
+
+  describe("reviewer waiting on a dependency during a review stage (MIR-3279)", () => {
+    const reviewerId = "33333333-3333-4333-8333-333333333333";
+    const coderId = "44444444-4444-4444-8444-444444444444";
+    const reviewerRunId = "55555555-5555-4555-8555-555555555555";
+    const issueId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const blockerId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    async function arrangeActiveReview() {
+      const policy = normalizeIssueExecutionPolicy({
+        stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
+      })!;
+      const issue = {
+        id: issueId, companyId: "company-1", status: "in_review", assigneeAgentId: reviewerId, assigneeUserId: null,
+        createdByUserId: "local-board", identifier: "PAP-3279", title: "Review in progress",
+        executionRunId: reviewerRunId, executionPolicy: policy,
+        executionState: {
+          status: "pending", currentStageId: policy.stages[0]!.id, currentStageIndex: 0, currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: reviewerId },
+          returnAssignee: { type: "agent", agentId: coderId },
+          completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+        },
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue, ...patch, updatedAt: new Date(),
+      }));
+      mockIssueService.addComment.mockResolvedValue({ id: "comment-1", issueId, companyId: "company-1", body: "decision" });
+      mockHeartbeatService.getRun.mockResolvedValue({
+        id: reviewerRunId, status: "running", agentId: reviewerId, companyId: "company-1",
+        runtimeMode: "legacy", contextSnapshot: { issueId },
+      } as never);
+      return createApp({ type: "agent", agentId: reviewerId, companyId: "company-1", runId: reviewerRunId });
+    }
+
+    function expectNothingStoppedOrSaved() {
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    }
+
+    it("refuses blocked from the active reviewer: no stop, no blocker edge, no comment, no decision", async () => {
+      const app = await arrangeActiveReview();
+      const res = await request(app).patch(`/api/issues/${issueId}`)
+        .send({ status: "blocked", blockedByIssueIds: [blockerId], comment: "Waiting on the other task" });
+      expect(res.status).toBe(422);
+      expect(res.body.details).toMatchObject({ code: "review_stage_blocked_status" });
+      expect(res.body.error).toBe("To wait during a review, keep the task in_review with blockedByIssueIds.");
+      expectNothingStoppedOrSaved();
+    });
+
+    it("refuses request-changes while an open blocker exists before stopping the reviewer's run", async () => {
+      const app = await arrangeActiveReview();
+      const { unprocessable } = await import("../errors.js");
+      mockIssueService.assertIssueReassignmentAllowed.mockRejectedValueOnce(
+        unprocessable("Issue is blocked by unresolved blockers", { unresolvedBlockerIssueIds: [blockerId] }),
+      );
+      const res = await request(app).patch(`/api/issues/${issueId}`)
+        .send({ status: "in_progress", blockedByIssueIds: [blockerId], comment: "Changes requested: fix it" });
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe("Issue is blocked by unresolved blockers");
+      expect(mockIssueService.assertIssueReassignmentAllowed).toHaveBeenCalledWith(
+        expect.objectContaining({ id: issueId }),
+        { status: "in_progress", assigneeAgentId: coderId, assigneeUserId: null, blockedByIssueIds: [blockerId] },
+      );
+      expectNothingStoppedOrSaved();
+    });
+
+    it("saves in_review with blockedByIssueIds from the reviewer without stopping its run", async () => {
+      const app = await arrangeActiveReview();
+      const res = await request(app).patch(`/api/issues/${issueId}`)
+        .send({ status: "in_review", blockedByIssueIds: [blockerId], comment: "Waiting for the dependency" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status: "in_review", blockedByIssueIds: [blockerId] }),
+        expect.anything(),
+      );
+    });
+
+    it("still stops the reviewer's run for a valid request-changes handoff", async () => {
+      const app = await arrangeActiveReview();
+      mockHeartbeatService.cancelRun.mockResolvedValueOnce({ status: "cancelled" } as never);
+      const res = await request(app).patch(`/api/issues/${issueId}`)
+        .send({ status: "in_progress", comment: "Changes requested: fix it" });
+      expect(res.status, `${JSON.stringify(res.body)} ${describeRouteError()}`).toBe(200);
+      expect(mockDbInsertValues).toHaveBeenCalledWith(expect.objectContaining({ issueId, outcome: "changes_requested" }));
+      expect(mockIssueService.assertIssueReassignmentAllowed).toHaveBeenCalled();
+      expect(mockHeartbeatService.cancelRun.mock.invocationCallOrder[0]!).toBeGreaterThan(
+        mockIssueService.assertIssueReassignmentAllowed.mock.invocationCallOrder[0]!,
+      );
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        issueId,
+        expect.objectContaining({ status: "in_progress", assigneeAgentId: coderId }),
+        expect.anything(),
+      );
+    });
   });
 
   it("lets a board user create a child issue with a scheduled monitor", async () => {

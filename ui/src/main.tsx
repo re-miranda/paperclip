@@ -96,6 +96,10 @@ applyLiveEventFreeQueryDefaults(queryClient);
 bindConnectivity(queryClient, connectivity);
 startPersistedQueryCache(queryClient, {
   buildId: typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null,
+  // Safari keeps every localStorage rewrite in a journal file that never shrinks
+  // while a tab stays open. The upstream default (100 KB/s per tab) could still
+  // collect gigabytes on an iPad within days.
+  writeBytesPerSecond: 10_000,
 });
 // Drafts, staged files and saved pages are cleared when the server reports
 // another account, or none, than the one that saved them.

@@ -34,6 +34,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "../index.js";
+import { withGeminiQuotaClassification } from "./quota-notice.js";
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const packageRootDir = path.resolve(moduleDir, "../..");
@@ -245,6 +246,9 @@ async function prepareGeminiRemoteManagedHome(
 function withGeminiAcpDefaults(options: GeminiAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     prepareRemoteManagedHome: prepareGeminiRemoteManagedHome,
+    // gemini_local declares runtimeToolDelivery "environment"; the CLI lane sets
+    // these variables itself, so the ACP lane must too (MIR-2855).
+    forwardRuntimeToolsEnv: true,
     ...options,
     adapterType: "gemini_local",
     moduleDir,
@@ -261,10 +265,11 @@ export function createGeminiAcpExecutor(options: GeminiAcpExecutorOptions = {}):
       currentExecutor = createAcpxEngineExecutor(withGeminiAcpDefaults(options));
       executor = currentExecutor;
     }
-    return currentExecutor({
+    const result = await currentExecutor({
       ...ctx,
       config: buildGeminiAcpConfig(ctx.config),
     });
+    return withGeminiQuotaClassification(result, new Date());
   };
 }
 

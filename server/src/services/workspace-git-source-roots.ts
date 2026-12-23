@@ -62,6 +62,11 @@ async function onlyEntry(directory: string, name: string): Promise<boolean> {
   return found;
 }
 
+async function withoutEntries(directory: string): Promise<boolean> {
+  const handle = await fs.opendir(directory);
+  try { return await handle.read() === null; } finally { await handle.close(); }
+}
+
 export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancestors?: boolean } = {}): Promise<WorkspaceGitSourceRoots | null> {
   let root = path.resolve(cwd), marker = "", markerEntry: Awaited<ReturnType<typeof entry>>;
   for (let depth = 0; ; depth++) {
@@ -71,7 +76,9 @@ export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancest
     if (!source.isDirectory() || source.isSymbolicLink()) throw invalid();
     root = await fs.realpath(root);
     marker = path.join(root, ".git"); markerEntry = await entry(marker);
-    if (markerEntry) break;
+    // MIR-2175: Codex leaves an empty placeholder .git behind when its sandboxed command is killed. No entries means
+    // no Git data to prove, so it counts as absent: the bare-layout guard and the ancestor walk still apply.
+    if (markerEntry && !(markerEntry.isDirectory() && !markerEntry.isSymbolicLink() && await withoutEntries(marker))) break;
     if (await entry(path.join(root, "objects")) && await entry(path.join(root, "HEAD"))) throw invalid();
     if (!options.ancestors || path.dirname(root) === root) return null;
     root = path.dirname(root);

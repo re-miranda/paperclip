@@ -2987,6 +2987,105 @@ async function listUnresolvedBlockerIssueIds(
     )
     .then((rows) => rows.map((row) => row.id));
 }
+type HandoffTarget = {
+  assigneeAgentId?: string | null;
+  assigneeUserId?: string | null;
+  status?: string;
+};
+
+/**
+ * A conversation task keeps its agent and cannot be completed or handed to a
+ * user. Shared by `update` and the route's pre-stop check (MIR-3279).
+ *
+ * Example: a task with `conversationAgentId` A refused for `assigneeAgentId` B.
+ */
+function assertConversationIdentityKept(
+  existing: { conversationAgentId: string | null },
+  change: HandoffTarget & { touchesConversationFields?: boolean },
+) {
+  if (!existing.conversationAgentId) return;
+  const movesAgent =
+    change.assigneeAgentId !== undefined && change.assigneeAgentId !== existing.conversationAgentId;
+  const closes = change.status === "done" || change.status === "cancelled";
+  if (!(movesAgent || change.assigneeUserId || change.touchesConversationFields || closes)) return;
+  throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
+}
+
+/**
+ * A task bound to an external channel keeps its agent. Shared by `update` and
+ * the route's pre-stop check (MIR-3279).
+ *
+ * Example: assigning agent B to a channel-bound task of agent A throws 409
+ * `chat_binding_agent_locked`.
+ */
+async function assertChannelBindingKeepsAgent(
+  dbOrTx: Pick<Db, "select">,
+  existing: { id: string; companyId: string; assigneeAgentId: string | null },
+  requestedAgentId: string | null | undefined,
+) {
+  if (requestedAgentId === undefined || requestedAgentId === existing.assigneeAgentId) return;
+  const externalBinding = await dbOrTx
+    .select({ id: chatConversations.id })
+    .from(chatConversations)
+    .where(and(eq(chatConversations.companyId, existing.companyId), eq(chatConversations.issueId, existing.id)))
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
+  if (!externalBinding) return;
+  throw conflict("Agent assignment cannot change while this task is bound to an external channel", {
+    code: "chat_binding_agent_locked",
+    conversationId: externalBinding.id,
+  });
+}
+
+type AssignmentReadinessInput = {
+  status?: string;
+  assigneeAgentId: string | null | undefined;
+  assigneeUserId: string | null | undefined;
+  blockedByIssueIds?: string[];
+};
+
+/**
+ * The save-time refusals that depend only on the effective status, assignee and
+ * blockers. `update` and `assertReassignmentAllowed` share it so the route can
+ * refuse before stopping a run with exactly the answer the save would give
+ * (MIR-3279).
+ *
+ * Example: status "in_progress" with a not-done blocker throws 422
+ * "Issue is blocked by unresolved blockers".
+ */
+async function assertAssignmentReadiness(
+  dbOrTx: Pick<Db, "select">,
+  existing: { id: string; companyId: string },
+  next: AssignmentReadinessInput,
+) {
+  if (next.assigneeAgentId && next.assigneeUserId) {
+    throw unprocessable("Issue can only have one assignee");
+  }
+  if (next.status !== "in_progress") return;
+  if (!next.assigneeAgentId && !next.assigneeUserId) {
+    throw unprocessable("in_progress issues require an assignee");
+  }
+  const dependencyReadiness =
+    next.blockedByIssueIds === undefined
+      ? (await listIssueDependencyReadinessMap(dbOrTx, existing.companyId, [existing.id])).get(existing.id)
+      : null;
+  const unresolvedBlockerIssueIds =
+    next.blockedByIssueIds !== undefined
+      ? await listUnresolvedBlockerIssueIds(dbOrTx, existing.companyId, next.blockedByIssueIds)
+      : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+  if (unresolvedBlockerIssueIds.length === 0) return;
+  const unresolvedBlockers = await listUnresolvedBlockerDetails(
+    dbOrTx,
+    existing.companyId,
+    unresolvedBlockerIssueIds,
+    dependencyReadiness?.pendingFinalizeBlockerIssueIds,
+  );
+  throw unprocessable("Issue is blocked by unresolved blockers", {
+    unresolvedBlockerIssueIds,
+    unresolvedBlockers,
+  });
+}
+
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
   companyId: string,
@@ -7860,6 +7959,34 @@ export function issueService(db: Db) {
     });
   }
 
+  /**
+   * The save-time assignee refusals (agent eligibility, user membership) that
+   * `update` applies after the readiness check. The route's precheck shares it
+   * so a refused hand-back never stops a run first (MIR-3279).
+   *
+   * Example: a terminated return assignee on `in_progress` throws 409
+   * `agent_not_assignable`.
+   */
+  async function assertNextAssigneesAssignable(
+    dbOrTx: Pick<Db, "select">,
+    companyId: string,
+    next: {
+      status?: string;
+      assigneeAgentId: string | null | undefined;
+      agentIdInRequest: boolean;
+      assigneeUserIdInRequest: string | null | undefined;
+    },
+  ) {
+    const shouldValidateAgent =
+      Boolean(next.assigneeAgentId) && (next.agentIdInRequest || next.status === "in_progress");
+    if (shouldValidateAgent) {
+      await assertAssignableAgent(dbOrTx as Db, companyId, next.assigneeAgentId, { kind: "work" });
+    }
+    if (next.assigneeUserIdInRequest) {
+      await assertAssignableUser(companyId, next.assigneeUserIdInRequest);
+    }
+  }
+
   async function assertAssignableUser(companyId: string, userId: string) {
     const membership = await db
       .select({ id: companyMemberships.id })
@@ -8261,6 +8388,36 @@ export function issueService(db: Db) {
     );
   }
 
+  /**
+   * The read-only refusals for a requested blocker list: self-block, unknown or
+   * foreign-company blockers, and cycles. `syncBlockedByIssueIds` applies them
+   * under its row locks; the route's pre-stop check applies them first so a
+   * refused handoff never stops a run (MIR-3279).
+   *
+   * Example: a well-formed UUID that is not an issue throws 422 "Blocked-by
+   * issues must belong to the same company".
+   */
+  async function assertBlockerReferencesValid(
+    issueId: string,
+    companyId: string,
+    blockedByIssueIds: string[],
+    dbOrTx: DbReader,
+  ) {
+    const deduped = [...new Set(blockedByIssueIds)];
+    if (deduped.some((candidate) => candidate === issueId)) {
+      throw unprocessable("Issue cannot be blocked by itself");
+    }
+    if (deduped.length === 0) return;
+    const relatedIssues = await dbOrTx
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, deduped)));
+    if (relatedIssues.length !== deduped.length) {
+      throw unprocessable("Blocked-by issues must belong to the same company");
+    }
+    await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
+  }
+
   async function syncBlockedByIssueIds(
     issueId: string,
     companyId: string,
@@ -8281,18 +8438,7 @@ export function issueService(db: Db) {
             ORDER BY ${issues.id}
             FOR UPDATE`,
       );
-      const relatedIssues = await dbOrTx
-        .select({ id: issues.id })
-        .from(issues)
-        .where(
-          and(eq(issues.companyId, companyId), inArray(issues.id, deduped)),
-        );
-      if (relatedIssues.length !== deduped.length) {
-        throw unprocessable(
-          "Blocked-by issues must belong to the same company",
-        );
-      }
-      await assertNoBlockingCycles(companyId, issueId, deduped, dbOrTx);
+      await assertBlockerReferencesValid(issueId, companyId, deduped, dbOrTx);
     }
 
     await notifyIssueAttentionRetentionWork(dbOrTx, { companyId, issueId });
@@ -9657,6 +9803,57 @@ export function issueService(db: Db) {
             : null,
         status: String(first.status),
       };
+    },
+
+    /**
+     * Runs the save-time refusals (conversation identity, channel binding, status,
+     * blockers, assignee eligibility) before anything is saved, so the route can
+     * refuse an update before it stops a run (MIR-3279). Same answer as `update`
+     * would give: the checks are shared.
+     *
+     * Not checked here: invalid `labelIds`, and the project, parent, workspace and
+     * privacy fields, plus any other `update` refusal outside the list above. A
+     * request that `update` refuses for one of those still stops the outgoing run
+     * first. Accepted on purpose: owner decision in MIR-3313. Before adding
+     * another copy of an `update` refusal here, read that task: the alternative
+     * (run `update`, then stop the run) was considered and not chosen.
+     *
+     * Example: reassigning to an agent while `blockedByIssueIds` has an open
+     * blocker and the status is `in_progress` throws 422 "Issue is blocked by
+     * unresolved blockers".
+     */
+    assertIssueReassignmentAllowed: async (
+      existing: {
+        id: string;
+        companyId: string;
+        status: string;
+        assigneeAgentId: string | null;
+        assigneeUserId: string | null;
+        conversationAgentId: string | null;
+      },
+      next: AssignmentReadinessInput,
+    ) => {
+      const agentChange = next.assigneeAgentId !== existing.assigneeAgentId ? next.assigneeAgentId : undefined;
+      const userChange = next.assigneeUserId !== existing.assigneeUserId ? next.assigneeUserId : undefined;
+      assertConversationIdentityKept(existing, {
+        assigneeAgentId: agentChange,
+        assigneeUserId: userChange,
+        status: next.status,
+      });
+      await assertChannelBindingKeepsAgent(db, existing, agentChange);
+      if (next.status) assertTransition(existing.status, next.status);
+      // Same order as `update`: unresolved blockers are answered before the
+      // blocker list itself is validated, so both give the same refusal.
+      await assertAssignmentReadiness(db, existing, next);
+      if (next.blockedByIssueIds !== undefined) {
+        await assertBlockerReferencesValid(existing.id, existing.companyId, next.blockedByIssueIds, db);
+      }
+      await assertNextAssigneesAssignable(db, existing.companyId, {
+        status: next.status,
+        assigneeAgentId: next.assigneeAgentId,
+        agentIdInRequest: agentChange !== undefined,
+        assigneeUserIdInRequest: userChange,
+      });
     },
 
     getById: async (raw: string) => {
@@ -12327,19 +12524,20 @@ export function issueService(db: Db) {
       if (data.parentId !== undefined && data.parentId !== existing.parentId) {
         await assertExecutionTaskParent(dbOrTx, existing.companyId, data.parentId);
       }
-      if (existing.conversationAgentId) {
-        if (data.scope !== undefined && data.scope !== "chat") {
-          throw unprocessable("Conversation issues must keep scope 'chat'");
-        }
-        if ((data.assigneeAgentId !== undefined && data.assigneeAgentId !== existing.conversationAgentId)
-          || data.assigneeUserId || data.conversationAgentId !== undefined || data.conversationUserId !== undefined
-          || data.conversationState !== undefined || data.conversationSessionGeneration !== undefined
-          || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
-          throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
-        }
-      } else if (data.scope === "chat") {
-        throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+      if (data.scope !== undefined && (data.scope === "chat") !== Boolean(existing.conversationAgentId)) {
+        throw unprocessable(existing.conversationAgentId
+          ? "Conversation issues must keep scope 'chat'"
+          : "Non-conversation issues cannot have scope 'chat'");
       }
+      assertConversationIdentityKept(existing, {
+        assigneeAgentId: data.assigneeAgentId,
+        assigneeUserId: data.assigneeUserId,
+        status: data.status,
+        touchesConversationFields:
+          data.conversationAgentId !== undefined || data.conversationUserId !== undefined ||
+          data.conversationState !== undefined || data.conversationSessionGeneration !== undefined ||
+          data.conversationBoundaryCommentId !== undefined,
+      });
 
       const {
         labelIds: nextLabelIds,
@@ -12380,31 +12578,7 @@ export function issueService(db: Db) {
           runIds: [actorRunId],
         });
       }
-      if (
-        issueData.assigneeAgentId !== undefined &&
-        issueData.assigneeAgentId !== existing.assigneeAgentId
-      ) {
-        const externalBinding = await dbOrTx
-          .select({ id: chatConversations.id })
-          .from(chatConversations)
-          .where(
-            and(
-              eq(chatConversations.companyId, existing.companyId),
-              eq(chatConversations.issueId, existing.id),
-            ),
-          )
-          .limit(1)
-          .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-        if (externalBinding) {
-          throw conflict(
-            "Agent assignment cannot change while this task is bound to an external channel",
-            {
-              code: "chat_binding_agent_locked",
-              conversationId: externalBinding.id,
-            },
-          );
-        }
-      }
+      await assertChannelBindingKeepsAgent(dbOrTx, existing, issueData.assigneeAgentId);
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
@@ -12487,66 +12661,18 @@ export function issueService(db: Db) {
           ? issueData.assigneeUserId
           : existing.assigneeUserId;
 
-      if (nextAssigneeAgentId && nextAssigneeUserId) {
-        throw unprocessable("Issue can only have one assignee");
-      }
-      if (
-        patch.status === "in_progress" &&
-        !nextAssigneeAgentId &&
-        !nextAssigneeUserId
-      ) {
-        throw unprocessable("in_progress issues require an assignee");
-      }
-      if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
-          blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
-                dbOrTx,
-                existing.companyId,
-                blockedByIssueIds,
-              )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
-        if (unresolvedBlockerIssueIds.length > 0) {
-          const unresolvedBlockers = await listUnresolvedBlockerDetails(
-            dbOrTx,
-            existing.companyId,
-            unresolvedBlockerIssueIds,
-            dependencyReadiness?.pendingFinalizeBlockerIssueIds,
-          );
-          throw unprocessable("Issue is blocked by unresolved blockers", {
-            unresolvedBlockerIssueIds,
-            unresolvedBlockers,
-          });
-        }
-      }
-      const shouldValidateNextAssignee =
-        Boolean(nextAssigneeAgentId) &&
-        (issueData.assigneeAgentId !== undefined ||
-          patch.status === "in_progress");
-      if (shouldValidateNextAssignee) {
-        await assertAssignableAgent(
-          dbOrTx as Db,
-          existing.companyId,
-          nextAssigneeAgentId,
-          { kind: "work" },
-        );
-      }
-      if (issueData.assigneeUserId) {
-        await assertAssignableUser(
-          existing.companyId,
-          issueData.assigneeUserId,
-        );
-      }
+      await assertAssignmentReadiness(dbOrTx, existing, {
+        status: patch.status,
+        assigneeAgentId: nextAssigneeAgentId,
+        assigneeUserId: nextAssigneeUserId,
+        blockedByIssueIds,
+      });
+      await assertNextAssigneesAssignable(dbOrTx, existing.companyId, {
+        status: patch.status,
+        assigneeAgentId: nextAssigneeAgentId,
+        agentIdInRequest: issueData.assigneeAgentId !== undefined,
+        assigneeUserIdInRequest: issueData.assigneeUserId,
+      });
       let nextProjectId =
         issueData.projectId !== undefined
           ? issueData.projectId

@@ -667,6 +667,46 @@ describe("sandbox adapter execution targets", () => {
     }
   });
 
+  // MIR-2855: a run-scoped secret reaches the child but never a staged file,
+  // even when the rest of the launch env is large enough to be staged.
+  it.each([false, true])("delivers secretEnv to the child without writing it to any file (streamed=%s)", async (streamOutputViaSession) => {
+    const rootDir = await createSandboxRoot("paperclip-secret-process-env-");
+    // Built at run time so this file's own text never contains the value.
+    const secret = ["secret", "launch", "value"].join("-");
+    const childPath = path.join(rootDir, "child.mjs");
+    await writeFile(childPath, 'process.stdout.write(`${process.env.RUN_SECRET}|${process.env.LARGE_CONTEXT.length}|${process.env.PAPERCLIP_PROCESS_SESSION_SECRET_ENV_B64 ?? "scrubbed"}`);\n');
+    const runtimeRootDir = path.join(rootDir, ".paperclip-runtime");
+    const bridge = await startAdapterExecutionTargetProcessSessionBridge({
+      runId: "secret-process-env", adapterKey: "acpx", runtimeRootDir,
+      target: { kind: "remote", transport: "sandbox", providerKey: "local-test", remoteCwd: rootDir, runner: createLocalSandboxRunner() },
+      command: process.execPath, args: [childPath], cwd: rootDir,
+      env: { LARGE_CONTEXT: "x".repeat(110_000) }, secretEnv: { RUN_SECRET: secret },
+      timeoutSec: 10, streamOutputViaSession,
+    });
+    try {
+      const result = await runProxyWithInput(bridge!.agentCommand, "", true);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toBe(`${secret}|110000|scrubbed`);
+      const files = (await readdir(runtimeRootDir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
+      for (const entry of files) {
+        const text = await readFile(path.join(entry.parentPath, entry.name), "utf8");
+        expect(text, entry.name).not.toContain(secret);
+        expect(text, entry.name).not.toContain(Buffer.from(JSON.stringify({ RUN_SECRET: secret })).toString("base64"));
+      }
+    } finally {
+      await bridge?.stop();
+    }
+  });
+
+  it("rejects an oversized secretEnv, naming its size and keys, instead of staging it", async () => {
+    const rootDir = await createSandboxRoot("paperclip-secret-too-large-");
+    await expect(startAdapterExecutionTargetProcessSessionBridge({
+      runId: "secret-too-large", adapterKey: "acpx", runtimeRootDir: rootDir,
+      target: { kind: "remote", transport: "sandbox", providerKey: "local-test", remoteCwd: rootDir, runner: createLocalSandboxRunner() },
+      command: process.execPath, args: [], cwd: rootDir, env: {}, secretEnv: { BIG_SECRET: "y".repeat(70_000) }, timeoutSec: 5,
+    })).rejects.toThrow(/Secret launch environment is \d+ base64 characters; expected at most 65536 \(keys: BIG_SECRET\)/);
+  });
+
   it("logs a streamed wrapper launch failure before forwarding its exit", async () => {
     const rootDir = await createSandboxRoot("paperclip-wrapper-launch-error-");
     const delegate = createLocalSandboxRunner();

@@ -61,4 +61,30 @@ describe("shouldWakeAssigneeForIssueComment", () => {
       true,
     );
   });
+
+  it("does not wake a review participant whose review cap is used up (MIR-2753)", () => {
+    const base = {
+      selfComment: false,
+      resumeRequested: false,
+      issueAtCommentStart: {},
+      reopened: false,
+      currentStatus: "in_review",
+    };
+    expect(shouldWakeAssigneeForIssueComment({ ...base, reviewCapBlocksWake: true })).toBe(false);
+    expect(shouldWakeAssigneeForIssueComment({ ...base, reviewCapBlocksWake: false })).toBe(true);
+    expect(shouldWakeAssigneeForIssueComment(base)).toBe(true);
+  });
+
+  it("still wakes when the comment itself reopened the task", () => {
+    expect(
+      shouldWakeAssigneeForIssueComment({
+        selfComment: false,
+        resumeRequested: false,
+        issueAtCommentStart: {},
+        reopened: true,
+        currentStatus: "todo",
+        reviewCapBlocksWake: true,
+      }),
+    ).toBe(true);
+  });
 });
