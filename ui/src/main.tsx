@@ -91,6 +91,10 @@ applyLiveEventFreeQueryDefaults(queryClient);
 bindConnectivity(queryClient, connectivity);
 startPersistedQueryCache(queryClient, {
   buildId: typeof __PAPERCLIP_BUILD_COMMIT__ === "string" ? __PAPERCLIP_BUILD_COMMIT__ : null,
+  // Safari keeps every localStorage rewrite in a journal file that never shrinks
+  // while a tab stays open. The upstream default (100 KB/s per tab) could still
+  // collect gigabytes on an iPad within days.
+  writeBytesPerSecond: 10_000,
 });
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
