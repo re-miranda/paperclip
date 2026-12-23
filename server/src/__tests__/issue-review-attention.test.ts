@@ -772,6 +772,7 @@ describeEmbeddedPostgres("issue review attention", () => {
       queuedWakeReviewId,
       hiddenInteractionReviewId,
       nearTermMonitorReviewId,
+      humanReviewerReviewId,
       strandedRecoveryReviewId,
     ].sort());
 
@@ -815,12 +816,13 @@ describeEmbeddedPostgres("issue review attention", () => {
       revisionApprovalReviewId,
       pendingApprovalReviewId,
       scheduledMonitorReviewId,
-      humanReviewerReviewId,
       participantReviewId,
       recoveryActionReviewId,
     ]) {
       expect(allPreloaded.get(id)?.state, id).toBe("covered");
     }
+    // Assigned to a person with no card: both reads call it stalled (MIR-2730).
+    expect(allPreloaded.get(humanReviewerReviewId)?.state).toBe("stalled");
 
     // Preloaded facts skip `approvals` and `recovery_actions` queries inside
     // `lane_review_liveness` while tracing active sub-phases without bloating Server-Timing.

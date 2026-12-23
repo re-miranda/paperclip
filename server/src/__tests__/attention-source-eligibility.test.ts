@@ -133,7 +133,14 @@ describe("attention summary enrichment helpers", () => {
       expectSuspect: boolean;
     }> = [
       { label: "plain stalled review", candidate: review({ id: "r-stalled" }), expectSuspect: true },
-      { label: "user assignee", candidate: review({ id: "r-user", assigneeUserId: "user-1" }), expectSuspect: false },
+      // Nothing tells the person what to do, so the feed must look at it (MIR-2730).
+      { label: "user assignee without a card", candidate: review({ id: "r-user", assigneeUserId: "user-1" }), expectSuspect: true },
+      {
+        label: "user assignee with a card",
+        candidate: review({ id: "r-user-card", assigneeUserId: "user-1" }),
+        context: { pendingInteractionIssueIds: new Set(["r-user-card"]) },
+        expectSuspect: false,
+      },
       {
         label: "pending approval",
         candidate: review({ id: "r-approval" }),

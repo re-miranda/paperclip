@@ -4,6 +4,7 @@ import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionSourceKind } from "@paperclipai/shared";
 import {
   createIssueReviewPathClassifier,
+  withoutUncardedHumanPaths,
   type IssueLivenessAgentInput,
 } from "./recovery/issue-graph-liveness.js";
 
@@ -354,7 +355,9 @@ export function filterSuspectReviews<T extends ReviewCoverageCandidate>(
     openRecoveryIssues: toWaitingPaths(context.activeRecoveryIssueIds, "active"),
     now: new Date(context.monitorSafetyNowMs),
   });
-  return reviews.filter((review) => classifyReviewPaths(review).length === 0);
+  // The same card rule as `listReviewAttention`, or the feed would drop a review
+  // the task list calls stalled (MIR-2730).
+  return reviews.filter((review) => withoutUncardedHumanPaths(review, classifyReviewPaths(review)).length === 0);
 }
 
 /**

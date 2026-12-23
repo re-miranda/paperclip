@@ -864,7 +864,7 @@ export async function listIssueReviewAttentionMap(
     const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
     for (const [reviewIndex, issue] of reviewIssues.entries()) {
       const reviewInput = livenessInput.issues[reviewIndex]!;
-    const pathFacts = withoutUncardedHumanPaths(reviewInput, reviewPathsOf(reviewInput));
+      const pathFacts = withoutUncardedHumanPaths(reviewInput, reviewPathsOf(reviewInput));
       const paths: IssueReviewAttentionPath[] = pathFacts.map((path) => {
         const interactionAudience =
           path.kind === "interaction" && path.ref

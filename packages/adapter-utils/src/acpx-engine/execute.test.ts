@@ -2352,7 +2352,8 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(delivered[0]!.PAPERCLIP_RUNTIME_TOOLS_TOKEN).toBe(token);
     expect(delivered[0]!.PAPERCLIP_RUNTIME_TOOLS_AVAILABLE).toBe("connections_search,connection_request");
     expect(await filesContaining(root, token)).toEqual([]);
-  });
+    // Copies this package's folder; that alone can take over 5 s on a small host.
+  }, 30_000);
 
   it("keeps the session key when only the runtime tool token changes", async () => {
     const config = { agent: "custom", agentCommand: "node ./fake-acp.js" };
